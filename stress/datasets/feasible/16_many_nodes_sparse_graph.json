@@ -1,0 +1,1100 @@
+{
+  "nodes": [
+    {
+      "id": "n000",
+      "zone": "z0",
+      "cpu": 28,
+      "ram": 24,
+      "activation_cost": 80
+    },
+    {
+      "id": "n001",
+      "zone": "z0",
+      "cpu": 34,
+      "ram": 25,
+      "activation_cost": 49
+    },
+    {
+      "id": "n002",
+      "zone": "z0",
+      "cpu": 28,
+      "ram": 35,
+      "activation_cost": 31
+    },
+    {
+      "id": "n003",
+      "zone": "z0",
+      "cpu": 38,
+      "ram": 29,
+      "activation_cost": 5
+    },
+    {
+      "id": "n004",
+      "zone": "z1",
+      "cpu": 39,
+      "ram": 34,
+      "activation_cost": 56
+    },
+    {
+      "id": "n005",
+      "zone": "z1",
+      "cpu": 43,
+      "ram": 39,
+      "activation_cost": 41
+    },
+    {
+      "id": "n006",
+      "zone": "z1",
+      "cpu": 25,
+      "ram": 47,
+      "activation_cost": 21
+    },
+    {
+      "id": "n007",
+      "zone": "z1",
+      "cpu": 44,
+      "ram": 41,
+      "activation_cost": 74
+    },
+    {
+      "id": "n008",
+      "zone": "z2",
+      "cpu": 43,
+      "ram": 61,
+      "activation_cost": 35
+    },
+    {
+      "id": "n009",
+      "zone": "z2",
+      "cpu": 28,
+      "ram": 31,
+      "activation_cost": 50
+    },
+    {
+      "id": "n010",
+      "zone": "z2",
+      "cpu": 27,
+      "ram": 43,
+      "activation_cost": 52
+    },
+    {
+      "id": "n011",
+      "zone": "z2",
+      "cpu": 38,
+      "ram": 27,
+      "activation_cost": 41
+    },
+    {
+      "id": "n012",
+      "zone": "z3",
+      "cpu": 39,
+      "ram": 47,
+      "activation_cost": 15
+    },
+    {
+      "id": "n013",
+      "zone": "z3",
+      "cpu": 35,
+      "ram": 25,
+      "activation_cost": 11
+    },
+    {
+      "id": "n014",
+      "zone": "z3",
+      "cpu": 27,
+      "ram": 55,
+      "activation_cost": 31
+    },
+    {
+      "id": "n015",
+      "zone": "z3",
+      "cpu": 29,
+      "ram": 48,
+      "activation_cost": 18
+    },
+    {
+      "id": "n016",
+      "zone": "z4",
+      "cpu": 40,
+      "ram": 44,
+      "activation_cost": 76
+    },
+    {
+      "id": "n017",
+      "zone": "z4",
+      "cpu": 46,
+      "ram": 39,
+      "activation_cost": 67
+    },
+    {
+      "id": "n018",
+      "zone": "z4",
+      "cpu": 45,
+      "ram": 32,
+      "activation_cost": 13
+    },
+    {
+      "id": "n019",
+      "zone": "z4",
+      "cpu": 44,
+      "ram": 40,
+      "activation_cost": 59
+    }
+  ],
+  "services": [
+    {
+      "id": "s000",
+      "cpu": 5,
+      "ram": 10,
+      "allowed_nodes": [
+        "n000",
+        "n019",
+        "n012",
+        "n014"
+      ]
+    },
+    {
+      "id": "s001",
+      "cpu": 8,
+      "ram": 8,
+      "allowed_nodes": [
+        "n001",
+        "n014",
+        "n018",
+        "n011"
+      ]
+    },
+    {
+      "id": "s002",
+      "cpu": 5,
+      "ram": 14,
+      "allowed_nodes": [
+        "n002",
+        "n019",
+        "n007",
+        "n006"
+      ]
+    },
+    {
+      "id": "s003",
+      "cpu": 9,
+      "ram": 7,
+      "allowed_nodes": [
+        "n003",
+        "n015",
+        "n008",
+        "n017"
+      ]
+    },
+    {
+      "id": "s004",
+      "cpu": 15,
+      "ram": 19,
+      "allowed_nodes": [
+        "n004",
+        "n008",
+        "n000",
+        "n002"
+      ]
+    },
+    {
+      "id": "s005",
+      "cpu": 9,
+      "ram": 17,
+      "allowed_nodes": [
+        "n005",
+        "n003",
+        "n015",
+        "n013"
+      ]
+    },
+    {
+      "id": "s006",
+      "cpu": 8,
+      "ram": 16,
+      "allowed_nodes": [
+        "n006",
+        "n010",
+        "n001",
+        "n000"
+      ]
+    },
+    {
+      "id": "s007",
+      "cpu": 16,
+      "ram": 13,
+      "allowed_nodes": [
+        "n007",
+        "n011",
+        "n016",
+        "n015"
+      ]
+    },
+    {
+      "id": "s008",
+      "cpu": 12,
+      "ram": 20,
+      "allowed_nodes": [
+        "n008",
+        "n003",
+        "n016",
+        "n014"
+      ]
+    },
+    {
+      "id": "s009",
+      "cpu": 8,
+      "ram": 8,
+      "allowed_nodes": [
+        "n009",
+        "n007",
+        "n000",
+        "n001"
+      ]
+    },
+    {
+      "id": "s010",
+      "cpu": 6,
+      "ram": 10,
+      "allowed_nodes": [
+        "n010",
+        "n003",
+        "n017",
+        "n001"
+      ]
+    },
+    {
+      "id": "s011",
+      "cpu": 9,
+      "ram": 11,
+      "allowed_nodes": [
+        "n011",
+        "n007",
+        "n019",
+        "n005"
+      ]
+    },
+    {
+      "id": "s012",
+      "cpu": 12,
+      "ram": 16,
+      "allowed_nodes": [
+        "n012",
+        "n003",
+        "n001",
+        "n007"
+      ]
+    },
+    {
+      "id": "s013",
+      "cpu": 17,
+      "ram": 8,
+      "allowed_nodes": [
+        "n013",
+        "n007",
+        "n018",
+        "n012"
+      ]
+    },
+    {
+      "id": "s014",
+      "cpu": 7,
+      "ram": 16,
+      "allowed_nodes": [
+        "n014",
+        "n012",
+        "n019",
+        "n004"
+      ]
+    },
+    {
+      "id": "s015",
+      "cpu": 6,
+      "ram": 17,
+      "allowed_nodes": [
+        "n015",
+        "n001",
+        "n012",
+        "n006"
+      ]
+    },
+    {
+      "id": "s016",
+      "cpu": 18,
+      "ram": 8,
+      "allowed_nodes": [
+        "n016",
+        "n007",
+        "n011",
+        "n000"
+      ]
+    },
+    {
+      "id": "s017",
+      "cpu": 16,
+      "ram": 17,
+      "allowed_nodes": [
+        "n017",
+        "n014",
+        "n008",
+        "n006"
+      ]
+    },
+    {
+      "id": "s018",
+      "cpu": 15,
+      "ram": 10,
+      "allowed_nodes": [
+        "n018",
+        "n019",
+        "n006",
+        "n009"
+      ]
+    },
+    {
+      "id": "s019",
+      "cpu": 14,
+      "ram": 19,
+      "allowed_nodes": [
+        "n019",
+        "n006",
+        "n014",
+        "n015"
+      ]
+    },
+    {
+      "id": "s020",
+      "cpu": 14,
+      "ram": 8,
+      "allowed_nodes": [
+        "n000",
+        "n009",
+        "n013",
+        "n016"
+      ]
+    },
+    {
+      "id": "s021",
+      "cpu": 14,
+      "ram": 8,
+      "allowed_nodes": [
+        "n001",
+        "n010",
+        "n017",
+        "n005"
+      ]
+    },
+    {
+      "id": "s022",
+      "cpu": 8,
+      "ram": 7,
+      "allowed_nodes": [
+        "n002",
+        "n012",
+        "n006",
+        "n000"
+      ]
+    },
+    {
+      "id": "s023",
+      "cpu": 10,
+      "ram": 5,
+      "allowed_nodes": [
+        "n003",
+        "n010",
+        "n009",
+        "n007"
+      ]
+    },
+    {
+      "id": "s024",
+      "cpu": 7,
+      "ram": 6,
+      "allowed_nodes": [
+        "n004",
+        "n001",
+        "n013",
+        "n017"
+      ]
+    },
+    {
+      "id": "s025",
+      "cpu": 18,
+      "ram": 9,
+      "allowed_nodes": [
+        "n005",
+        "n018",
+        "n019",
+        "n015"
+      ]
+    },
+    {
+      "id": "s026",
+      "cpu": 11,
+      "ram": 16,
+      "allowed_nodes": [
+        "n006",
+        "n012",
+        "n003",
+        "n016"
+      ]
+    },
+    {
+      "id": "s027",
+      "cpu": 14,
+      "ram": 11,
+      "allowed_nodes": [
+        "n007",
+        "n015",
+        "n012",
+        "n018"
+      ]
+    },
+    {
+      "id": "s028",
+      "cpu": 15,
+      "ram": 20,
+      "allowed_nodes": [
+        "n008",
+        "n005",
+        "n006",
+        "n003"
+      ]
+    },
+    {
+      "id": "s029",
+      "cpu": 13,
+      "ram": 8,
+      "allowed_nodes": [
+        "n009",
+        "n002",
+        "n007",
+        "n014"
+      ]
+    },
+    {
+      "id": "s030",
+      "cpu": 13,
+      "ram": 18,
+      "allowed_nodes": [
+        "n010",
+        "n014",
+        "n008",
+        "n017"
+      ]
+    },
+    {
+      "id": "s031",
+      "cpu": 13,
+      "ram": 6,
+      "allowed_nodes": [
+        "n011",
+        "n003",
+        "n001",
+        "n009"
+      ]
+    },
+    {
+      "id": "s032",
+      "cpu": 11,
+      "ram": 7,
+      "allowed_nodes": [
+        "n012",
+        "n003",
+        "n011",
+        "n013"
+      ]
+    },
+    {
+      "id": "s033",
+      "cpu": 8,
+      "ram": 8,
+      "allowed_nodes": [
+        "n013",
+        "n004",
+        "n017",
+        "n007"
+      ]
+    },
+    {
+      "id": "s034",
+      "cpu": 12,
+      "ram": 20,
+      "allowed_nodes": [
+        "n014",
+        "n015",
+        "n009",
+        "n006"
+      ]
+    },
+    {
+      "id": "s035",
+      "cpu": 14,
+      "ram": 18,
+      "allowed_nodes": [
+        "n015",
+        "n009",
+        "n004",
+        "n008"
+      ]
+    },
+    {
+      "id": "s036",
+      "cpu": 6,
+      "ram": 14,
+      "allowed_nodes": [
+        "n016",
+        "n001",
+        "n006",
+        "n008"
+      ]
+    },
+    {
+      "id": "s037",
+      "cpu": 8,
+      "ram": 5,
+      "allowed_nodes": [
+        "n017",
+        "n014",
+        "n008",
+        "n018"
+      ]
+    },
+    {
+      "id": "s038",
+      "cpu": 14,
+      "ram": 15,
+      "allowed_nodes": [
+        "n018",
+        "n019",
+        "n007",
+        "n004"
+      ]
+    },
+    {
+      "id": "s039",
+      "cpu": 10,
+      "ram": 14,
+      "allowed_nodes": [
+        "n019",
+        "n009",
+        "n007",
+        "n012"
+      ]
+    },
+    {
+      "id": "s040",
+      "cpu": 7,
+      "ram": 5,
+      "allowed_nodes": [
+        "n000",
+        "n016",
+        "n004",
+        "n012"
+      ]
+    },
+    {
+      "id": "s041",
+      "cpu": 9,
+      "ram": 8,
+      "allowed_nodes": [
+        "n001",
+        "n015",
+        "n006",
+        "n007"
+      ]
+    },
+    {
+      "id": "s042",
+      "cpu": 12,
+      "ram": 11,
+      "allowed_nodes": [
+        "n002",
+        "n006",
+        "n019",
+        "n018"
+      ]
+    },
+    {
+      "id": "s043",
+      "cpu": 18,
+      "ram": 14,
+      "allowed_nodes": [
+        "n003",
+        "n012",
+        "n005",
+        "n008"
+      ]
+    },
+    {
+      "id": "s044",
+      "cpu": 13,
+      "ram": 9,
+      "allowed_nodes": [
+        "n004",
+        "n017",
+        "n015",
+        "n005"
+      ]
+    },
+    {
+      "id": "s045",
+      "cpu": 14,
+      "ram": 10,
+      "allowed_nodes": [
+        "n005",
+        "n014",
+        "n018",
+        "n003"
+      ]
+    },
+    {
+      "id": "s046",
+      "cpu": 5,
+      "ram": 10,
+      "allowed_nodes": [
+        "n006",
+        "n002",
+        "n013",
+        "n004"
+      ]
+    },
+    {
+      "id": "s047",
+      "cpu": 14,
+      "ram": 13,
+      "allowed_nodes": [
+        "n007",
+        "n012",
+        "n016",
+        "n013"
+      ]
+    },
+    {
+      "id": "s048",
+      "cpu": 15,
+      "ram": 19,
+      "allowed_nodes": [
+        "n008",
+        "n002",
+        "n005",
+        "n007"
+      ]
+    },
+    {
+      "id": "s049",
+      "cpu": 6,
+      "ram": 12,
+      "allowed_nodes": [
+        "n009",
+        "n007",
+        "n016",
+        "n017"
+      ]
+    },
+    {
+      "id": "s050",
+      "cpu": 5,
+      "ram": 13,
+      "allowed_nodes": [
+        "n010",
+        "n016",
+        "n009",
+        "n013"
+      ]
+    },
+    {
+      "id": "s051",
+      "cpu": 16,
+      "ram": 10,
+      "allowed_nodes": [
+        "n011",
+        "n007",
+        "n015",
+        "n008"
+      ]
+    },
+    {
+      "id": "s052",
+      "cpu": 14,
+      "ram": 20,
+      "allowed_nodes": [
+        "n012",
+        "n004",
+        "n019",
+        "n013"
+      ]
+    },
+    {
+      "id": "s053",
+      "cpu": 10,
+      "ram": 7,
+      "allowed_nodes": [
+        "n013",
+        "n005",
+        "n002",
+        "n019"
+      ]
+    },
+    {
+      "id": "s054",
+      "cpu": 5,
+      "ram": 15,
+      "allowed_nodes": [
+        "n014",
+        "n007",
+        "n013",
+        "n004"
+      ]
+    },
+    {
+      "id": "s055",
+      "cpu": 9,
+      "ram": 13,
+      "allowed_nodes": [
+        "n015",
+        "n012",
+        "n011",
+        "n002"
+      ]
+    },
+    {
+      "id": "s056",
+      "cpu": 16,
+      "ram": 19,
+      "allowed_nodes": [
+        "n016",
+        "n010",
+        "n011",
+        "n004"
+      ]
+    },
+    {
+      "id": "s057",
+      "cpu": 17,
+      "ram": 14,
+      "allowed_nodes": [
+        "n017",
+        "n013",
+        "n004",
+        "n014"
+      ]
+    },
+    {
+      "id": "s058",
+      "cpu": 11,
+      "ram": 5,
+      "allowed_nodes": [
+        "n018",
+        "n015",
+        "n001",
+        "n004"
+      ]
+    },
+    {
+      "id": "s059",
+      "cpu": 18,
+      "ram": 6,
+      "allowed_nodes": [
+        "n019",
+        "n015",
+        "n013",
+        "n007"
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "from": "s000",
+      "to": "s044",
+      "volume": 29
+    },
+    {
+      "from": "s000",
+      "to": "s047",
+      "volume": 40
+    },
+    {
+      "from": "s001",
+      "to": "s025",
+      "volume": 32
+    },
+    {
+      "from": "s001",
+      "to": "s028",
+      "volume": 50
+    },
+    {
+      "from": "s002",
+      "to": "s044",
+      "volume": 75
+    },
+    {
+      "from": "s003",
+      "to": "s005",
+      "volume": 68
+    },
+    {
+      "from": "s003",
+      "to": "s027",
+      "volume": 59
+    },
+    {
+      "from": "s004",
+      "to": "s045",
+      "volume": 94
+    },
+    {
+      "from": "s004",
+      "to": "s053",
+      "volume": 82
+    },
+    {
+      "from": "s005",
+      "to": "s024",
+      "volume": 32
+    },
+    {
+      "from": "s005",
+      "to": "s031",
+      "volume": 85
+    },
+    {
+      "from": "s006",
+      "to": "s047",
+      "volume": 12
+    },
+    {
+      "from": "s006",
+      "to": "s056",
+      "volume": 66
+    },
+    {
+      "from": "s006",
+      "to": "s057",
+      "volume": 38
+    },
+    {
+      "from": "s007",
+      "to": "s015",
+      "volume": 44
+    },
+    {
+      "from": "s007",
+      "to": "s031",
+      "volume": 69
+    },
+    {
+      "from": "s007",
+      "to": "s034",
+      "volume": 15
+    },
+    {
+      "from": "s007",
+      "to": "s057",
+      "volume": 39
+    },
+    {
+      "from": "s010",
+      "to": "s017",
+      "volume": 13
+    },
+    {
+      "from": "s011",
+      "to": "s041",
+      "volume": 50
+    },
+    {
+      "from": "s012",
+      "to": "s059",
+      "volume": 23
+    },
+    {
+      "from": "s013",
+      "to": "s056",
+      "volume": 30
+    },
+    {
+      "from": "s014",
+      "to": "s021",
+      "volume": 89
+    },
+    {
+      "from": "s014",
+      "to": "s055",
+      "volume": 28
+    },
+    {
+      "from": "s015",
+      "to": "s030",
+      "volume": 100
+    },
+    {
+      "from": "s015",
+      "to": "s033",
+      "volume": 6
+    },
+    {
+      "from": "s015",
+      "to": "s036",
+      "volume": 86
+    },
+    {
+      "from": "s016",
+      "to": "s023",
+      "volume": 81
+    },
+    {
+      "from": "s016",
+      "to": "s026",
+      "volume": 32
+    },
+    {
+      "from": "s016",
+      "to": "s039",
+      "volume": 6
+    },
+    {
+      "from": "s016",
+      "to": "s046",
+      "volume": 75
+    },
+    {
+      "from": "s017",
+      "to": "s048",
+      "volume": 72
+    },
+    {
+      "from": "s017",
+      "to": "s057",
+      "volume": 2
+    },
+    {
+      "from": "s018",
+      "to": "s027",
+      "volume": 91
+    },
+    {
+      "from": "s018",
+      "to": "s055",
+      "volume": 4
+    },
+    {
+      "from": "s018",
+      "to": "s058",
+      "volume": 77
+    },
+    {
+      "from": "s019",
+      "to": "s028",
+      "volume": 54
+    },
+    {
+      "from": "s021",
+      "to": "s025",
+      "volume": 31
+    },
+    {
+      "from": "s022",
+      "to": "s056",
+      "volume": 73
+    },
+    {
+      "from": "s024",
+      "to": "s035",
+      "volume": 75
+    },
+    {
+      "from": "s024",
+      "to": "s041",
+      "volume": 5
+    },
+    {
+      "from": "s024",
+      "to": "s049",
+      "volume": 32
+    },
+    {
+      "from": "s024",
+      "to": "s055",
+      "volume": 81
+    },
+    {
+      "from": "s026",
+      "to": "s038",
+      "volume": 50
+    },
+    {
+      "from": "s026",
+      "to": "s058",
+      "volume": 7
+    },
+    {
+      "from": "s028",
+      "to": "s054",
+      "volume": 63
+    },
+    {
+      "from": "s033",
+      "to": "s038",
+      "volume": 15
+    },
+    {
+      "from": "s033",
+      "to": "s050",
+      "volume": 96
+    },
+    {
+      "from": "s034",
+      "to": "s058",
+      "volume": 55
+    },
+    {
+      "from": "s035",
+      "to": "s057",
+      "volume": 93
+    },
+    {
+      "from": "s036",
+      "to": "s040",
+      "volume": 10
+    },
+    {
+      "from": "s036",
+      "to": "s058",
+      "volume": 14
+    },
+    {
+      "from": "s039",
+      "to": "s047",
+      "volume": 28
+    },
+    {
+      "from": "s039",
+      "to": "s059",
+      "volume": 15
+    },
+    {
+      "from": "s041",
+      "to": "s053",
+      "volume": 78
+    },
+    {
+      "from": "s042",
+      "to": "s044",
+      "volume": 7
+    },
+    {
+      "from": "s044",
+      "to": "s046",
+      "volume": 13
+    },
+    {
+      "from": "s048",
+      "to": "s051",
+      "volume": 67
+    }
+  ],
+  "same_zone_rate": 2,
+  "cross_zone_rate": 12
+}
