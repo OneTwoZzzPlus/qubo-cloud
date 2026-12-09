@@ -13,17 +13,16 @@ SA_END = 9.5
 now = lambda: time.perf_counter() - T0_PROC
 
 
-# Zero-weight extensions cost no iterations. 
-# Add _propose_<name> and set its weight to enable an operator.
+# Percentages in original selection order. Zero-weight extensions cost no
+# iterations. Add _propose_<name> and set its weight to enable an operator.
 MOVE_NAMES = ("flow", "swap", "best", "close", "open", "ejection",
               "three_way", "block", "close_ejection", "random")
 MOVE_WEIGHTS = (
-    (15, 12, 6, 2, 0.5, 0, 0, 0, 0, 64.5),
-    (15, 12, 6, 2, 0.5, 0, 0, 0, 0, 64.5),
-    (15, 12, 6, 2, 0.5, 0, 0, 0, 0, 64.5),
-    (15, 12, 25, 0, 0, 0, 0, 0, 0, 48),
+    (15, 12,  6, 2, .5, .16, .8,  0,   0, 63.54),
+    (15, 12,  6, 2, .5, .24, 1.2, .16, 0, 62.90),
+    (15, 12,  6, 2, .5, .32, 1.2, .24, 0, 62.74),
+    (15, 12, 25, 0,  0, .16, .8,  .24, 0, 46.80),
 )
-
 
 class CloudSolver:
     def __init__(self, instance: dict):
@@ -166,8 +165,8 @@ class CloudSolver:
             if noise > 1.2:
                 noise = 0.3
 
-        # Если быстрый multi-start не нашёл допустимое состояние, 
-        # продолжаем обычные noisy greedy-попытки.
+        # Сохраняем исходную страховку: если быстрый multi-start не нашёл
+        # допустимое состояние, продолжаем обычные noisy greedy-попытки.
         attempt = 0
         while best_pos is None and now() < SA_END:
             candidate = self.construct_greedy(
@@ -818,6 +817,442 @@ class CloudSolver:
                 or Lr[n] - ram[s] + ram[t] > cap_r[n]):
             return
         return self._swap_dE(s, t), s, m, t, n
+
+    # New moves only: none of these methods runs on an old-operator iteration.
+    def _plan_move(self, plan):
+        """Strict final feasibility and exact QUBO delta; return flat proposal.
+        Precondition: resource-feasible working state (the SA invariant).
+        plan contains distinct services, each with a final destination.
+        """
+        if not plan or self.n_over:
+            return None
+        pos, cnt = self.pos, self.cnt
+        lc, lr = self.Lc[:], self.Lr[:]
+        dc = {}
+        gz = {}
+        conflicts = self.replica_conflict_count[0]
+        zones, groups = self.zone_of_node, self.group_of_service
+        for s, m in plan.items():
+            n = pos[s]
+            if n == m or m not in self.allowed_set[s]:
+                return None
+            c, r = self.service_cpu[s], self.service_ram[s]
+            lc[n] -= c; lc[m] += c
+            lr[n] -= r; lr[m] += r
+            dc[n] = dc.get(n, 0) - 1
+            dc[m] = dc.get(m, 0) + 1
+            g = groups[s]
+            if g >= 0 and zones[n] != zones[m]:
+                a, b = (g, zones[n]), (g, zones[m])
+                old = gz.get(a, self.group_zone_counts[g][a[1]])
+                new = gz.get(b, self.group_zone_counts[g][b[1]])
+                conflicts += new - old + 1
+                gz[a] = old - 1; gz[b] = new + 1
+        if conflicts:
+            return None
+        dE = -self.P_replica * self.replica_conflict_count[0]
+        for n, d in dc.items():
+            if lc[n] > self.node_cpu[n] or lr[n] > self.node_ram[n]:
+                return None
+            dE += self.activation_cost[n] * ((cnt[n] + d > 0) - (cnt[n] > 0))
+        # Every changed flow pair once, including pairs internal to the plan.
+        # One-hot assignment/link terms cancel; resource penalties are zero.
+        W, adj, get = self.W, self.adjacency, plan.get
+        for s, m in plan.items():
+            old, new = W[pos[s]], W[m]
+            for t, v in adj[s]:
+                q = get(t)
+                if q is None:
+                    q = pos[t]
+                elif t < s:
+                    continue
+                dE += v * (new[q] - old[pos[t]])
+        move = [dE]
+        for s, m in plan.items():
+            move.extend((s, m))
+        return move
+
+    def _propose_three_way(self):
+        """Two services on A exchange with one on B; at most 3 samples."""
+        if self._nm < 3 or self.n_over:
+            return None
+        rnd, pos, on, cnt = self._rnd, self.pos, self.on, self.cnt
+        cpu, ram, lc, lr = self.service_cpu, self.service_ram, self.Lc, self.Lr
+        ac, ar, allowed = self.node_cpu, self.node_ram, self.allowed_set
+        for _ in range(3):
+            s = self.movable[int(rnd() * self._nm)]
+            a = pos[s]
+            if cnt[a] < 2:
+                continue
+            choices = [b for b in self.allowed[s] if b != a and cnt[b]]
+            if not choices:
+                continue
+            b = choices[int(rnd() * len(choices))]
+            ab = [t for t in on[a] if t != s and b in allowed[t]]
+            if not ab:
+                continue
+            t = ab[int(rnd() * len(ab))]
+            c, r = cpu[s] + cpu[t], ram[s] + ram[t]
+            # Filter the receiving singleton by BOTH net resource changes.
+            lowc, highc = lc[b] + c - ac[b], ac[a] - lc[a] + c
+            lowr, highr = lr[b] + r - ar[b], ar[a] - lr[a] + r
+            ba = [u for u in on[b] if a in allowed[u]
+                  and lowc <= cpu[u] <= highc and lowr <= ram[u] <= highr]
+            if not ba:
+                continue
+            u = ba[int(rnd() * len(ba))]
+            move = self._plan_move({s: b, t: b, u: a})
+            if move is not None:
+                return move
+        return None
+
+    def _chain_targets(self, s, state, destinations, limit=3, blocked=False, forbidden_zone=-1):
+        """Bounded ranked destinations. Prefer direct fits for ejected services."""
+        pos, cnt, lc, lr, gz = state
+        n = pos[s]
+        c, r = self.service_cpu[s], self.service_ram[s]
+        g, zones = self.group_of_service[s], self.zone_of_node
+        choices = [m for m in self.allowed[s] if m != n
+                   and (destinations is None or m in destinations)
+                   and zones[m] != forbidden_zone
+                   and c <= self.node_cpu[m] and r <= self.node_ram[m]]
+        if len(choices) > 10:
+            choices = self.rnd.sample(choices, 10)
+        scored = []
+        for m in choices:
+            over = lc[m] + c > self.node_cpu[m] or lr[m] + r > self.node_ram[m]
+            if blocked and not over:
+                continue
+            conflict = g >= 0 and zones[n] != zones[m] and gz[g][zones[m]] > 0
+            # Ranking only: exact energy is computed after the whole chain.
+            row = self.W[m]
+            cost = 0
+            for t, v in self.adjacency[s]:
+                cost += v * row[pos[t]]
+            if not cnt[m]:
+                cost += self.activation_cost[m]
+            scored.append((over or conflict, cost, m))
+        scored.sort()
+        return [m for _, _, m in scored[:limit]]
+
+    def _repair_chain(self, plan, state, s, m, max_moves, budget, deadline,
+                      destinations=None, min_extra=0, avoid_swap=False):
+        """Apply a root to SCRATCH, repair deficits by bounded DFS.
+        Success retains scratch changes; failure restores scratch and plan.
+        Previously planned services are immutable. Global state is read-only.
+        """
+        pos, _, lc, lr, gz = state
+        cpu, ram, ac, ar = self.service_cpu, self.service_ram, self.node_cpu, self.node_ram
+        groups, zones = self.group_of_service, self.zone_of_node
+        virtual = self._virtual_reloc
+        initial_len = len(plan)
+        root_old = pos[s]
+        base_conflicts = self.replica_conflict_count[0]
+
+        def visit(a, b):
+            if budget[0] <= 0 or now() >= deadline:
+                return False
+            budget[0] -= 1
+            old = pos[a]
+            plan[a] = b
+            virtual(state, a, b)
+            # A capacity violation can only arise at a planned destination.
+            bad = -1
+            for k in plan.values():
+                if lc[k] > ac[k] or lr[k] > ar[k]:
+                    bad = k
+                    break
+            blockers = None
+            if bad >= 0:
+                dc, dr = max(0, lc[bad] - ac[bad]), max(0, lr[bad] - ar[bad])
+                blockers = [t for t in self.on[bad] if t not in plan and len(self.allowed[t]) > 1]
+                # Cover both deficits first; no expensive normalization needed.
+                blockers.sort(key=lambda t: ((cpu[t] >= dc) + (ram[t] >= dr),
+                              min(cpu[t], dc) * max(1, dr) + min(ram[t], dr) * max(1, dc),
+                              len(self.allowed[t])), reverse=True)
+            else:
+                # With a clean initial state only planned destination zones
+                # can conflict; otherwise scan all groups (rare hot-state case).
+                if base_conflicts:
+                    conflict = next(((g, z) for g, row in enumerate(gz)
+                                     for z, k in enumerate(row) if k > 1), None)
+                else:
+                    conflict = None
+                    for t, k in plan.items():
+                        g, z = groups[t], zones[k]
+                        if g >= 0 and gz[g][z] > 1:
+                            conflict = g, z
+                            break
+                if conflict is not None:
+                    g, z = conflict
+                    if not base_conflicts:
+                        # t above is the incoming replica, its neighbors are
+                        # exactly the other group members.
+                        members = self.replica_neighbors[t]
+                    else:
+                        members = range(self.S)
+                    blockers = [t for t in members if groups[t] == g and t not in plan
+                                and zones[pos[t]] == z and len(self.allowed[t]) > 1]
+                    blockers.sort(key=lambda t: len(self.allowed[t]), reverse=True)
+            if blockers is None:
+                extra = len(plan) - initial_len
+                swap = avoid_swap and extra == 2 and any(
+                    t != s and self.pos[t] == m and k == root_old for t, k in plan.items())
+                if extra >= 1 + min_extra and not swap:
+                    return True
+            elif len(plan) < max_moves:
+                for t in blockers[:2]:
+                    for k in self._chain_targets(t, state, destinations,
+                                                  forbidden_zone=zones[pos[t]] if bad < 0 else -1):
+                        if visit(t, k):
+                            return True
+                        if budget[0] <= 0:
+                            break
+                    if budget[0] <= 0:
+                        break
+            virtual(state, a, old)
+            del plan[a]
+            return False
+
+        result = visit(s, m)
+        visit = None  # break recursive closure cycle; release scratch immediately
+        return result
+
+    def _propose_ejection(self):
+        """Capacity-blocked root, 2–4 relocations; ordinary swaps excluded."""
+        if not self._nm or self.n_over:
+            return None
+        deadline = min(SA_END, now() + 0.0007)
+        rnd = self._rnd
+        # A flow-biased root half the time, random otherwise.
+        if self.total_volume > 0 and rnd() < 0.5:
+            i = min(len(self.flow_pairs) - 1, bisect_right(self.cum_volume, rnd() * self.total_volume))
+            s, t, _ = self.flow_pairs[i]
+            if rnd() < 0.5:
+                s = t
+            if len(self.allowed[s]) <= 1:
+                return None
+        else:
+            s = self.movable[int(rnd() * self._nm)]
+        targets = self._chain_targets(s, self._view, None, blocked=True)
+        if not targets:
+            return None
+        # Cheap two-hop path A->B->C, with no scratch copy or recursion.
+        # A->B->A is an ordinary SWAP and is deliberately excluded.
+        # Try only the first ranked blocked root and at most two blockers.
+        if self.replica_conflict_count[0] == 0:
+            m = targets[0]
+            old = self.pos[s]
+            lc, lr = self.Lc, self.Lr
+            cpu, ram = self.service_cpu, self.service_ram
+            ac, ar = self.node_cpu, self.node_ram
+            dc, dr = lc[m] + cpu[s] - ac[m], lr[m] + ram[s] - ar[m]
+            tried = 0
+            for u in self.on[m]:
+                if cpu[u] < dc or ram[u] < dr or len(self.allowed[u]) <= 1:
+                    continue
+                tried += 1
+                choices = self.allowed[u]
+                if len(choices) > 10:
+                    choices = self.rnd.sample(choices, 10)
+                for k in choices:
+                    if (k != m and k != old and lc[k] + cpu[u] <= ac[k]
+                            and lr[k] + ram[u] <= ar[k]):
+                        move = self._plan_move({s: m, u: k})
+                        if move is not None:
+                            return move
+                if tried >= 2:
+                    break
+        state = (self.pos[:], self.cnt[:], self.Lc[:], self.Lr[:],
+                 [row[:] for row in self.group_zone_counts])
+        # On tiny neighborhoods a long failed chain costs more than trying
+        # a different root next time. Keep all four depths available.
+        plan, budget = {}, [10 if self.S <= 12 else 20]
+        for m in targets:
+            if self._repair_chain(plan, state, s, m, 4, budget, deadline,
+                                  min_extra=1, avoid_swap=True):
+                return self._plan_move(plan)
+            if budget[0] <= 0 or now() >= deadline:
+                break
+        return None
+
+    def _select_block(self):
+        """Grow a small flow/node/replica neighborhood incrementally."""
+        if self._nm < 4:
+            return []
+        size = min(self._nm, self.rnd.randrange(4, 7))
+        mode = self.rnd.randrange(3)
+        block = [self.rnd.choice(self.movable)]
+        chosen = set(block)
+        scores = {}
+        while len(block) < size:
+            s = block[-1]
+            if mode != 1:
+                for t, v in self.adjacency[s]:
+                    if t not in chosen and len(self.allowed[t]) > 1:
+                        scores[t] = scores.get(t, 0) + abs(v) + 1
+            if mode != 0:
+                for t in self.on[self.pos[s]]:
+                    if t not in chosen and len(self.allowed[t]) > 1:
+                        scores[t] = scores.get(t, 0) + 5
+            if mode == 2:
+                for t in self.replica_neighbors[s]:
+                    if t not in chosen and len(self.allowed[t]) > 1:
+                        scores[t] = scores.get(t, 0) + 10
+            if scores:
+                t = max(scores, key=scores.get)
+                del scores[t]
+            else:
+                t = self.rnd.choice([t for t in self.movable if t not in chosen])
+            block.append(t); chosen.add(t)
+        return block
+
+    def _search_block(self, block, deadline, max_states=112):
+        """Incremental objective in bounded DFS; exact plan validation ONCE.
+        External flow costs cached per service/destination; internal pairs,
+        activation and replica feasibility incorporated as assignments are made.
+        """
+        if not block or self.n_over:
+            return None
+        pos, W, zones = self.pos, self.W, self.zone_of_node
+        cpu, ram, ac, ar = self.service_cpu, self.service_ram, self.node_cpu, self.node_ram
+        activation, groups = self.activation_cost, self.group_of_service
+        lc, lr, cnt = self.Lc[:], self.Lr[:], self.cnt[:]
+        gz = [row[:] for row in self.group_zone_counts]
+        selected = set(block)
+        for s in block:
+            n = pos[s]; lc[n] -= cpu[s]; lr[n] -= ram[s]; cnt[n] -= 1
+            if groups[s] >= 0:
+                gz[groups[s]][zones[n]] -= 1
+        if self.replica_conflict_count[0] and any(k > 1 for row in gz for k in row):
+            return None
+        # Rank nodes by external flow and a fractional activation proxy.
+        choices = {}
+        external = {}
+        for s in block:
+            if now() >= deadline:
+                return None
+            old = pos[s]
+            cand = [m for m in self.allowed[s] if m != old]
+            if len(cand) > 10:
+                cand = self.rnd.sample(cand, 10)
+            cand.append(old)
+            edges = [(pos[t], v) for t, v in self.adjacency[s] if t not in selected]
+            ext = {m: sum(v * W[m][q] for q, v in edges) for m in cand}
+            external[s] = ext
+            cand = [m for m in cand if lc[m] + cpu[s] <= ac[m] and lr[m] + ram[s] <= ar[m]
+                    and (groups[s] < 0 or not gz[groups[s]][zones[m]])]
+            cand.sort(key=lambda m: ext[m] + (activation[m] / len(block) if not cnt[m] else 0))
+            top = cand[:4]
+            if old in cand and old not in top:
+                top[-1] = old
+            if not top:
+                return None
+            choices[s] = top
+        order = sorted(block, key=lambda s: (len(choices[s]), -cpu[s] - ram[s]))
+        index = {s: i for i, s in enumerate(order)}
+        internal = [[(index[t], v) for t, v in self.adjacency[s]
+                     if t in index and index[t] < i] for i, s in enumerate(order)]
+        original = [pos[s] for s in order]
+        baseline = (sum(external[s][pos[s]] for s in order)
+                    + sum(activation[m] for m in set(original) if not cnt[m])
+                    + sum(v * W[original[i]][original[j]] for i, edges in enumerate(internal) for j, v in edges)
+                    + self.P_replica * self.replica_conflict_count[0])
+        # Safe lower bound for nonnegative costs. Negative inputs disable it.
+        prune = (self.same >= 0 and self.cross >= 0 and min(activation) >= 0
+                 and all(v >= 0 for s in block for _, v in self.adjacency[s]))
+        size = len(order)
+        suffix = [0] * (size + 1)
+        for i in range(size - 1, -1, -1):
+            s = order[i]
+            suffix[i] = suffix[i+1] + min(external[s][m] for m in choices[s])
+        current = [0] * size
+        best, best_score, visited = None, baseline, 0
+
+        def dfs(i, score):
+            nonlocal best, best_score, visited
+            if i == size:
+                if score < best_score - 1e-9:
+                    best_score, best = score, current[:]
+                return
+            if prune and score + suffix[i] >= best_score - 1e-9:
+                return
+            s = order[i]; c, r, g = cpu[s], ram[s], groups[s]
+            for m in choices[s]:
+                if visited >= max_states or (not (visited & 15) and now() >= deadline):
+                    return
+                visited += 1
+                z = zones[m]
+                if lc[m] + c > ac[m] or lr[m] + r > ar[m] or (g >= 0 and gz[g][z]):
+                    continue
+                value = score + external[s][m] + (activation[m] if not cnt[m] else 0)
+                row = W[m]
+                for j, v in internal[i]:
+                    value += v * row[current[j]]
+                if prune and value + suffix[i+1] >= best_score - 1e-9:
+                    continue
+                lc[m] += c; lr[m] += r; cnt[m] += 1
+                if g >= 0: gz[g][z] += 1
+                current[i] = m
+                dfs(i + 1, value)
+                if g >= 0: gz[g][z] -= 1
+                lc[m] -= c; lr[m] -= r; cnt[m] -= 1
+
+        dfs(0, 0)
+        dfs = None  # do not retain the scratch buffers until cyclic GC
+        if best is None:
+            return None
+        move = self._plan_move({s: m for s, m in zip(order, best) if m != pos[s]})
+        return move if move is not None and move[0] < -1e-9 else None
+
+    def _propose_block(self):
+        deadline = min(SA_END, now() + 0.001)
+        return self._search_block(self._select_block(), deadline)
+
+    def _close_ejection_from(self, n, deadline):
+        """Evacuate n to previously active nodes, sharing the bounded repair DFS."""
+        if self.n_over or not self.cnt[n] or self.cnt[n] > 12:
+            return None
+        destinations = {m for m in range(self.N) if m != n and self.cnt[m]}
+        if not destinations:
+            return None
+        # Necessary aggregate capacity and allowed-node checks, before copying.
+        if (sum(self.node_cpu[m] - self.Lc[m] for m in destinations) < self.Lc[n]
+                or sum(self.node_ram[m] - self.Lr[m] for m in destinations) < self.Lr[n]):
+            return None
+        roots = list(self.on[n])
+        if any(not (self.allowed_set[s] & destinations) for s in roots):
+            return None
+        roots.sort(key=lambda s: (len(self.allowed_set[s] & destinations),
+                                  -self.service_cpu[s] - self.service_ram[s]))
+        state = (self.pos[:], self.cnt[:], self.Lc[:], self.Lr[:],
+                 [row[:] for row in self.group_zone_counts])
+        plan, budget = {}, [60]
+        for s in roots:
+            if s in plan:
+                continue  # replica repair may already have evacuated this root
+            if budget[0] <= 0 or now() >= deadline:
+                return None
+            for m in self._chain_targets(s, state, destinations):
+                if self._repair_chain(plan, state, s, m, len(plan) + 4, budget,
+                                      deadline, destinations):
+                    break
+            else:
+                return None
+        if state[1][n] or len(plan) <= len(roots):
+            return None  # ordinary CLOSE already handles evacuation without ejections
+        return self._plan_move(plan)
+
+    def _propose_close_ejection(self):
+        deadline = min(SA_END, now() + 0.0015)
+        # Choose from light active nodes; keep randomness rather than always
+        # hammering the same impossible evacuation.
+        candidates = [n for n in range(self.N) if 0 < self.cnt[n] <= 12]
+        if not candidates:
+            return None
+        sample = self.rnd.sample(candidates, min(3, len(candidates)))
+        n = min(sample, key=lambda m: self.cnt[m] / max(1, self.activation_cost[m]))
+        return self._close_ejection_from(n, deadline)
 
     def _compile_schedule(self):
         """Four CDFs; disabled operators are never looked up or called."""
