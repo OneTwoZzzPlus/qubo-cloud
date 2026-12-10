@@ -1,11 +1,11 @@
 # QUBO на практике
 
 - [Отправленные решения](./base/)
-- [Помойка реализаций](./vibe/)
 - [Открытые датасеты](./cloud/)
-- [Стресс-тесты](./stress/)
+- [Синтетические датасеты](./datasets/)
+- [Тестирующие скрипты](./scripts/)
 
-Тесты на сравнения на открытых датасетах (результат [`results/`](./results/))
+Тесты на открытых и синтетических датасетах (результат [`results/`](./results/))
 
 ```bash
 python scripts/test.py \
@@ -13,12 +13,6 @@ python scripts/test.py \
     DEV solution.py \
     --suite train \
     --n 8 --m 1 --seed-start 48400
-```
-
-Стресс-тесты на робастность (результат [`stress/results/`](./stress/results/))
-
-```bash
-python stress/stress.py BASE05 base/05_solution.py BASE05-all vibe/solution_gpt_05_all.py
 ```
 
 ## Задача
