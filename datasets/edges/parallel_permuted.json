@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "task": "cloud",
+  "id": "parallel_permuted",
+  "nodes": [
+    {
+      "id": "node Ω 26",
+      "zone": "z1",
+      "cpu": 4,
+      "ram": 4,
+      "activation_cost": 10
+    },
+    {
+      "id": "node Ω 13",
+      "zone": "z0",
+      "cpu": 4,
+      "ram": 4,
+      "activation_cost": 10
+    },
+    {
+      "id": "node Ω 0",
+      "zone": "z0",
+      "cpu": 4,
+      "ram": 4,
+      "activation_cost": 10
+    }
+  ],
+  "services": [
+    {
+      "id": "service Ж 51",
+      "cpu": 2,
+      "ram": 2,
+      "allowed_nodes": [
+        "node Ω 26",
+        "node Ω 13",
+        "node Ω 0"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "service Ж 34",
+      "cpu": 2,
+      "ram": 2,
+      "allowed_nodes": [
+        "node Ω 26",
+        "node Ω 13",
+        "node Ω 0"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "service Ж 17",
+      "cpu": 2,
+      "ram": 2,
+      "allowed_nodes": [
+        "node Ω 26",
+        "node Ω 13",
+        "node Ω 0"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "service Ж 0",
+      "cpu": 2,
+      "ram": 2,
+      "allowed_nodes": [
+        "node Ω 26",
+        "node Ω 13",
+        "node Ω 0"
+      ],
+      "replica_group": null
+    }
+  ],
+  "flows": [
+    {
+      "from": "service Ж 17",
+      "to": "service Ж 0",
+      "volume": 15
+    },
+    {
+      "from": "service Ж 34",
+      "to": "service Ж 51",
+      "volume": 12
+    }
+  ],
+  "same_zone_rate": 2,
+  "cross_zone_rate": 7
+}

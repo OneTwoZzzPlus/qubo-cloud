@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "task": "cloud",
+  "id": "single",
+  "nodes": [
+    {
+      "id": "n0",
+      "zone": "z0",
+      "cpu": 4,
+      "ram": 4,
+      "activation_cost": 10
+    }
+  ],
+  "services": [
+    {
+      "id": "s0",
+      "cpu": 4,
+      "ram": 4,
+      "allowed_nodes": [
+        "n0"
+      ],
+      "replica_group": null
+    }
+  ],
+  "flows": [],
+  "same_zone_rate": 2,
+  "cross_zone_rate": 7
+}

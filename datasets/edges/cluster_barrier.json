@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "task": "cloud",
+  "id": "cluster_barrier",
+  "nodes": [
+    {
+      "id": "n0",
+      "zone": "z0",
+      "cpu": 4,
+      "ram": 4,
+      "activation_cost": 30
+    },
+    {
+      "id": "n1",
+      "zone": "z1",
+      "cpu": 5,
+      "ram": 5,
+      "activation_cost": 5
+    }
+  ],
+  "services": [
+    {
+      "id": "s0",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s1",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0",
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s2",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0",
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s3",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0",
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s4",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0",
+        "n1"
+      ],
+      "replica_group": null
+    }
+  ],
+  "flows": [
+    {
+      "from": "s1",
+      "to": "s2",
+      "volume": 15
+    },
+    {
+      "from": "s1",
+      "to": "s3",
+      "volume": 15
+    },
+    {
+      "from": "s1",
+      "to": "s4",
+      "volume": 15
+    },
+    {
+      "from": "s2",
+      "to": "s3",
+      "volume": 15
+    },
+    {
+      "from": "s2",
+      "to": "s4",
+      "volume": 15
+    },
+    {
+      "from": "s3",
+      "to": "s4",
+      "volume": 15
+    }
+  ],
+  "same_zone_rate": 2,
+  "cross_zone_rate": 7
+}

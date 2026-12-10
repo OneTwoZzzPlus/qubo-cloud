@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "task": "cloud",
+  "id": "cycle_4",
+  "nodes": [
+    {
+      "id": "n0",
+      "zone": "z0",
+      "cpu": 2,
+      "ram": 2,
+      "activation_cost": 10
+    },
+    {
+      "id": "n1",
+      "zone": "z1",
+      "cpu": 2,
+      "ram": 2,
+      "activation_cost": 10
+    },
+    {
+      "id": "n2",
+      "zone": "z2",
+      "cpu": 2,
+      "ram": 2,
+      "activation_cost": 10
+    },
+    {
+      "id": "n3",
+      "zone": "z3",
+      "cpu": 2,
+      "ram": 2,
+      "activation_cost": 10
+    }
+  ],
+  "services": [
+    {
+      "id": "s0",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s1",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s2",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n2"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s3",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n3"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s4",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n0",
+        "n1"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s5",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n1",
+        "n2"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s6",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n2",
+        "n3"
+      ],
+      "replica_group": null
+    },
+    {
+      "id": "s7",
+      "cpu": 1,
+      "ram": 1,
+      "allowed_nodes": [
+        "n3",
+        "n0"
+      ],
+      "replica_group": null
+    }
+  ],
+  "flows": [
+    {
+      "from": "s4",
+      "to": "s1",
+      "volume": 20
+    },
+    {
+      "from": "s5",
+      "to": "s2",
+      "volume": 20
+    },
+    {
+      "from": "s6",
+      "to": "s3",
+      "volume": 20
+    },
+    {
+      "from": "s7",
+      "to": "s0",
+      "volume": 20
+    }
+  ],
+  "same_zone_rate": 2,
+  "cross_zone_rate": 7
+}

@@ -32,9 +32,11 @@ class CloudSolver:
         
         self.prepare_instance(instance)
         self.prepare_penalty()
-        self.prepare_initial_placement()
+        if self.prepare_initial_placement() is None:
+            return
         self.build_qubo()
         self.init_search_state()
+        self.initial_descent()
         self.annealing()
     
     def emit(self, placement):
@@ -140,108 +142,387 @@ class CloudSolver:
                 cost += volume * self.W[n][m]
         return cost
 
-    def prepare_initial_placement(self):
-        """[GREEDY] Multi-start: несколько порядков сервисов и адаптивный шум."""
-        best_pos, best_cost = None, None
-        deadline = min(now() + 0.35, 0.6)
-        noise = 0.0
-        variant = 0
-        n_feasible = 0
+    def _init_domains(self):
+        """[GREEDY] Private initialization data; never changes the QUBO domains."""
+        ac, ar = self.node_cpu, self.node_ram
+        c, r = self.service_cpu, self.service_ram
+        self._idom = [tuple(n for n in self.allowed[s] if c[s] <= ac[n]
+                            and r[s] <= ar[n]) for s in range(self.S)]
+        self._izmask = [sum(1 << z for z in {self.zone_of_node[n] for n in a})
+                        for a in self._idom]
+        self._izones = [mask.bit_count() for mask in self._izmask]
+        ca = max(1, sum(ac) / max(1, self.N))
+        ra = max(1, sum(ar) / max(1, self.N))
+        self._isize = [c[s] / ca + r[s] / ra for s in range(self.S)]
+        self._ideg = [sum(abs(v) for _, v in a) for a in self.adjacency]
+        self._igroups = [[] for _ in range(self.G)]
+        for s, g in enumerate(self.group_of_service):
+            if g >= 0:
+                self._igroups[g].append(s)
 
-        while now() < deadline:
-            candidate = self.construct_greedy(noise, variant=variant)
-            if candidate is not None:
-                n_feasible += 1
-                cost = self.placement_cost(candidate)
-                if best_cost is None or cost < best_cost:
-                    best_pos, best_cost = candidate, cost
-                if n_feasible >= 8:
-                    break
-                noise = max(0.0, noise - 0.03)
-            else:
-                noise += 0.05
-
-            variant = (variant + 1) & 1
-            if noise > 1.2:
-                noise = 0.3
-
-        # Сохраняем исходную страховку: если быстрый multi-start не нашёл
-        # допустимое состояние, продолжаем обычные noisy greedy-попытки.
-        attempt = 0
-        while best_pos is None and now() < SA_END:
-            candidate = self.construct_greedy(
-                min(1.0, 0.1 * attempt), variant=attempt & 1
-            )
-            if candidate is not None:
-                best_pos = candidate
-                best_cost = self.placement_cost(candidate)
-                break
-            attempt += 1
-
-        if best_pos is None:
-            self.emit([self.allowed[s][0] if self.allowed[s] else 0
-                       for s in range(self.S)])
-            raise ValueError("не найдено допустимое размещение")
-
-        self.initial_placement = best_pos
-        self.emit(self.initial_placement)
-        self.best["pos"] = self.initial_placement[:]
-        return self.initial_placement
+    def _initial_valid(self, p):
+        if p is None or len(p) != self.S:
+            return False
+        c, r = [0] * self.N, [0] * self.N
+        masks = [0] * self.G
+        for s, n in enumerate(p):
+            if n not in self.allowed_set[s]:
+                return False
+            c[n] += self.service_cpu[s]
+            r[n] += self.service_ram[s]
+            if c[n] > self.node_cpu[n] or r[n] > self.node_ram[n]:
+                return False
+            g = self.group_of_service[s]
+            if g >= 0:
+                b = 1 << self.zone_of_node[n]
+                if masks[g] & b:
+                    return False
+                masks[g] |= b
+        return True
 
     def construct_greedy(self, noise, variant=0):
-        """[GREEDY] Жадная конструкция: узкие сервисы или сервисы с большим flow-degree."""
+        """[GREEDY] Cost-aware portfolio: constrained, flow-frontier, or packing order."""
         p = [-1] * self.S
-        cu = [0] * self.N
-        ru = [0] * self.N
-        c = [0] * self.N
-        gzz = [[0] * self.Z for _ in range(self.G)]
-        mc = max(self.service_cpu + [1])
-        mr = max(self.service_ram + [1])
-
-        if variant == 0:
-            order = sorted(range(self.S), key=lambda s: (
-                len(self.allowed[s]) + noise * self.rnd.random() * 4,
-                -(self.service_cpu[s] / mc + self.service_ram[s] / mr)
-                * (1 + noise * self.rnd.random())))
-        else:
-            order = sorted(range(self.S), key=lambda s: (
-                -sum(abs(v) for _, v in self.adjacency[s])
-                - noise * self.rnd.random() * 300,
-                len(self.allowed[s])))
-
-        scale = self.Mscale * 0.2 + 1
-        for s in order:
-            bc, bn = None, -1
-            for m in self.allowed[s]:
-                if (cu[m] + self.service_cpu[s] > self.node_cpu[m]
-                        or ru[m] + self.service_ram[s] > self.node_ram[m]):
+        c, r = self.node_cpu[:], self.node_ram[:]
+        counts = [0] * self.N
+        masks = [0] * self.G
+        dom, size, deg = self._idom, self._isize, self._ideg
+        cpu, ram, zone, group = self.service_cpu, self.service_ram, self.zone_of_node, self.group_of_service
+        rnd = self.rnd.random
+        # Cost scale per service, not the most expensive service in the instance.
+        typical = max(1, (sum(self.activation_cost) + self.total_volume * max(abs(self.same), abs(self.cross))) / max(1, self.S))
+        dmax = max(deg, default=1) or 1
+        frontier = [0] * self.S
+        jitter = [rnd() for _ in range(self.S)]
+        order = list(range(self.S))
+        mode = variant % 4
+        # Always prioritize a truly forced service; reserve scarce replica zones.
+        def priority(s):
+            g = group[s]
+            z = self._izones[s] if g >= 0 else self.N + 1
+            scarcity = len(dom[s]) / max(1, self.N)
+            if mode == 0:
+                k = -2 * scarcity + size[s] + deg[s] / dmax
+            elif mode == 1:
+                k = -scarcity + .3 * size[s] + 3 * deg[s] / dmax
+            elif mode == 2:
+                k = -2 * scarcity + 2.5 * size[s]
+            else:
+                k = -3 * scarcity + .7 * size[s] + deg[s] / dmax
+            if g >= 0:
+                k += len(self._igroups[g]) / max(1, z)
+            return k + noise * jitter[s]
+        pri = [priority(s) for s in order]
+        order.sort(key=lambda s: (len(dom[s]) != 1, -pri[s]))
+        # Packing pressure is small for loose instances, stronger for tight ones.
+        util = max(sum(cpu) / max(1, sum(c)), sum(ram) / max(1, sum(r)))
+        pressure = (max(0., util - .55) * typical * (1.5 if mode == 2 else .5))
+        for i in range(self.S):
+            if mode == 1 and len(dom[order[i]]) != 1:
+                j = max(range(i, self.S), key=lambda j: pri[order[j]] + 2 * frontier[order[j]] / dmax)
+                order[i], order[j] = order[j], order[i]
+            s = order[i]
+            g = group[s]
+            cs, rs = cpu[s], ram[s]
+            used_mask = masks[g] if g >= 0 else 0
+            # Cache placed-neighbor traffic by node and zone.
+            nf, zf = {}, {}
+            for t, v in self.adjacency[s]:
+                q = p[t]
+                if q >= 0:
+                    nf[q] = nf.get(q, 0) + v
+                    z = zone[q]
+                    zf[z] = zf.get(z, 0) + v
+            best, bn = float('inf'), -1
+            for n in dom[s]:
+                if c[n] < cs or r[n] < rs or used_mask & (1 << zone[n]):
                     continue
-                g = self.group_of_service[s]
-                if g >= 0 and gzz[g][self.zone_of_node[m]]:
-                    continue
-
-                f = 0
-                for t, v in self.adjacency[s]:
-                    q = p[t]
-                    if q >= 0:
-                        f += v * self.W[m][q]
-                if c[m] == 0:
-                    f += self.activation_cost[m]
-                f += noise * self.rnd.random() * scale
-                if bc is None or f < bc:
-                    bc, bn = f, m
-
+                if g >= 0:
+                    # Do not consume the last available zone of another unplaced replica.
+                    taken = used_mask | (1 << zone[n])
+                    if any(t != s and p[t] < 0 and not (self._izmask[t] & ~taken)
+                           for t in self._igroups[g]):
+                        continue
+                # The omitted cross*sum(volume) is constant over candidate nodes.
+                f = (self.same - self.cross) * zf.get(zone[n], 0) - self.same * nf.get(n, 0)
+                if not counts[n]:
+                    # Amortized opening encourages useful large nodes, with a
+                    # conservative full-price portfolio member as well.
+                    opening = self.activation_cost[n]
+                    if mode != 0:
+                        fill = max(cs / max(1, c[n]), rs / max(1, r[n]))
+                        opening *= .25 + .75 * fill
+                    f += opening
+                if pressure:
+                    # Protect the scarce dimension; complement CPU-heavy and RAM-heavy loads.
+                    fc = (c[n] - cs) / max(1, self.node_cpu[n])
+                    fr = (r[n] - rs) / max(1, self.node_ram[n])
+                    f += pressure * (abs(fc - fr) + (.2 * (fc + fr) if mode == 2 else 0))
+                if noise:
+                    f += noise * typical * rnd()
+                if f < best:
+                    best, bn = f, n
             if bn < 0:
                 return None
             p[s] = bn
-            cu[bn] += self.service_cpu[s]
-            ru[bn] += self.service_ram[s]
-            c[bn] += 1
-            g = self.group_of_service[s]
+            c[bn] -= cs
+            r[bn] -= rs
+            counts[bn] += 1
             if g >= 0:
-                gzz[g][self.zone_of_node[bn]] += 1
-
+                masks[g] |= 1 << zone[bn]
+            for t, v in self.adjacency[s]:
+                if p[t] < 0:
+                    frontier[t] += abs(v)
         return p
+
+    def _exact_slack_start(self, deadline):
+        """[GREEDY] Bounded exact cover for globally saturated CPU and RAM. Generate
+        node packs via a last-pair sum index; use bitset Algorithm X with
+        node/service primary and replica-zone secondary constraints."""
+        if (sum(self.service_cpu)!=sum(self.node_cpu) or sum(self.service_ram)!=sum(self.node_ram)
+                or self.S>85 or self.N>24 or any(c<=0 or r<=0 for c,r in zip(self.service_cpu,self.service_ram))):
+            return None
+        cpu,ram,group,zone=self.service_cpu,self.service_ram,self.group_of_service,self.zone_of_node
+        rows=[];ticks=0;limit=18000
+        def node_packs(n):
+            nonlocal ticks
+            if now()>=deadline:return None
+            order=sorted((s for s,a in enumerate(self._idom) if n in a),key=lambda s:(-cpu[s],-ram[s]))
+            C=[cpu[s] for s in order];R=[ram[s] for s in order]
+            B=[1<<s for s in order];G=[0 if group[s]<0 else 1<<(group[s]*self.Z+zone[n]) for s in order]
+            k=len(order);pairs={};singles={}
+            if not k:return None
+            for i in range(k):
+                singles.setdefault((C[i],R[i]),[]).append(i)
+                for j in range(i+1,k):
+                    if G[i]&G[j]:continue
+                    c,r=C[i]+C[j],R[i]+R[j]
+                    if c<=self.node_cpu[n] and r<=self.node_ram[n]:
+                        pairs.setdefault((c,r),[]).append((i,B[i]|B[j],G[i]|G[j]))
+            mn_c,mn_r=min(C),min(R);packs=[];aborted=False
+            def enum(i,c,r,mask,gm):
+                nonlocal ticks,aborted
+                ticks+=1
+                if not(ticks&255) and now()>=deadline:aborted=True;return
+                if not mask:
+                    for j in singles.get((c,r),()):
+                        packs.append((B[j],G[j]))
+                for j,b,g in pairs.get((c,r),()):
+                    if j>=i and not gm&g:packs.append((mask|b,gm|g))
+                if len(packs)>limit:aborted=True;return
+                if c<3*mn_c or r<3*mn_r:return
+                for j in range(i,k-2):
+                    if C[j]>c-2*mn_c or R[j]>r-2*mn_r or gm&G[j]:continue
+                    # Recurse only to packs with >=3 services in total;
+                    # at deeper levels only the last-pair branch is needed.
+                    enum(j+1,c-C[j],r-R[j],mask|B[j],gm|G[j])
+                    if aborted:return
+            # Only singles at the root and pairs at every prefix: each pack
+            # is generated exactly once, in increasing order of indices.
+            if self.node_cpu[n]==0 and self.node_ram[n]==0:packs=[(0,0)]
+            else:enum(0,self.node_cpu[n],self.node_ram[n],0,0)
+            enum=None
+            if aborted or not packs:return None
+            return packs
+
+        for n in range(self.N):
+            packs=node_packs(n)
+            if packs is None:return None
+            self.rnd.shuffle(packs)
+            rows.extend((n,mask,gm) for mask,gm in packs)
+            if len(rows)>60000:return None
+        # Incidence bitsets: primary (nodes, services), secondary (group, zone).
+        primary=[0]*(self.N+self.S);secondary={};rowkeys=[]
+        for i,(n,mask,gm) in enumerate(rows):
+            bit=1<<i;keys=[n];b=mask;gkeys=[]
+            while b:
+                x=b&-b;b-=x;keys.append(self.N+x.bit_length()-1)
+            for k in keys:primary[k]|=bit
+            b=gm
+            while b:
+                x=b&-b;b-=x;secondary[x]=secondary.get(x,0)|bit;gkeys.append(x)
+            rowkeys.append((keys,gkeys))
+            if not(i&255) and now()>=deadline:return None
+        chosen=[];visits=0
+        def cover(active,uncovered):
+            nonlocal visits
+            visits+=1
+            if not uncovered:return True
+            if now()>=deadline:return False
+            best=0;bc=len(rows)+1;b=uncovered
+            while b:
+                x=b&-b;b-=x;k=x.bit_length()-1
+                cand=primary[k]&active;nc=cand.bit_count()
+                if not nc:return False
+                if nc<bc:best,bc=cand,nc
+                if bc==1:break
+            while best:
+                x=best&-best;best-=x;i=x.bit_length()-1
+                keys,gkeys=rowkeys[i];conflicts=0;done=0
+                for k in keys:conflicts|=primary[k];done|=1<<k
+                for k in gkeys:conflicts|=secondary[k]
+                chosen.append(i)
+                if cover(active&~conflicts,uncovered&~done):return True
+                chosen.pop()
+                if now()>=deadline:return False
+            return False
+        ok=cover((1<<len(rows))-1,(1<<len(primary))-1);cover=None
+        if not ok:return None
+        p=[-1]*self.S
+        for i in chosen:
+            n,mask,_=rows[i]
+            while mask:
+                bit=mask&-mask;mask-=bit;p[bit.bit_length()-1]=n
+        return p if self._initial_valid(p) else None
+
+    def _feasibility_start(self, deadline):
+        """[GREEDY] Separate min-conflicts search on complete assignments. No output
+        or annealing state until all three hard constraints hold."""
+        dom, cpu, ram = self._idom, self.service_cpu, self.service_ram
+        ac, ar, zone, group = self.node_cpu, self.node_ram, self.zone_of_node, self.group_of_service
+        rnd = self.rnd
+        if any(not a for a in dom):
+            return None
+        # Normalize resource overload by typical service demand, not price.
+        wc = self.S / max(1, sum(cpu))
+        wr = self.S / max(1, sum(ram))
+        def pen(n, c, r):
+            x, y = max(0, c - ac[n]) * wc, max(0, r - ar[n]) * wr
+            return x + y + .25 * (x*x + y*y)
+        best_p, best_v = None, float('inf')
+        restart = 0
+        while now() < deadline:
+            p = [-1] * self.S
+            lc, lr = [0]*self.N, [0]*self.N
+            on = [set() for _ in range(self.N)]
+            gz = [[0]*self.Z for _ in range(self.G)]
+            def put(s, n, p=p, lc=lc, lr=lr, on=on, gz=gz):
+                a = p[s]; g = group[s]
+                if a >= 0:
+                    lc[a] -= cpu[s]; lr[a] -= ram[s]; on[a].remove(s)
+                    if g >= 0: gz[g][zone[a]] -= 1
+                p[s] = n; on[n].add(s); lc[n] += cpu[s]; lr[n] += ram[s]
+                if g >= 0: gz[g][zone[n]] += 1
+            # Start from a balanced complete packing, or perturb the best near-feasible state.
+            if best_p is not None and restart % 3:
+                for s,n in enumerate(best_p): put(s,n)
+                for s in rnd.sample(range(self.S), min(self.S, max(2, self.S//12))):
+                    put(s, rnd.choice(dom[s]))
+            else:
+                order = sorted(range(self.S), key=lambda s: (len(dom[s]) != 1,
+                    len(dom[s]) / max(1,self.N) - self._isize[s] - (1 if group[s]>=0 else 0) + rnd.random()*.4))
+                for s in order:
+                    g=group[s]; cs,rs=cpu[s],ram[s]
+                    n=min(dom[s], key=lambda n: pen(n,lc[n]+cs,lr[n]+rs)-pen(n,lc[n],lr[n])
+                        + (2*gz[g][zone[n]] if g>=0 else 0)
+                        + .1*abs((lc[n]+cs)/max(1,ac[n])-(lr[n]+rs)/max(1,ar[n])) + rnd.random()*.15)
+                    put(s,n)
+            tabu = [-1]*self.S; until=[0]*self.S
+            stale=0; local_best=float('inf')
+            for it in range(max(500, 35*self.S)):
+                if not (it & 15) and now() >= deadline: return None
+                badn = [n for n in range(self.N) if lc[n]>ac[n] or lr[n]>ar[n]]
+                badg = [(g,z) for g,row in enumerate(gz) for z,k in enumerate(row) if k>1]
+                if not badn and not badg:
+                    return p if self._initial_valid(p) else None
+                value = sum(pen(n,lc[n],lr[n]) for n in badn) + 2*sum(gz[g][z]*(gz[g][z]-1)//2 for g,z in badg)
+                if value < best_v - 1e-10:
+                    best_v, best_p = value, p[:]
+                if value < local_best - 1e-10:
+                    local_best=value;stale=0
+                else: stale+=1
+                if stale>max(180, 5*self.S): break
+                bad=[]
+                if badn:
+                    n=rnd.choice(badn);bad.extend(s for s in on[n] if len(dom[s])>1)
+                if badg:
+                    g,z=rnd.choice(badg);bad.extend(s for s in self._igroups[g] if zone[p[s]]==z and len(dom[s])>1)
+                if not bad: break
+                s=rnd.choice(bad); a=p[s]; cs,rs=cpu[s],ram[s]; g=group[s]; za=zone[a]
+                pa=pen(a,lc[a],lr[a]); chosen=None; bd=float('inf')
+                # Relocation and two-service exchange, including overloaded intermediate states.
+                for b in dom[s]:
+                    if b==a: continue
+                    zb=zone[b]; pb=pen(b,lc[b],lr[b]); samezone=za==zb
+                    gd=0 if g<0 or samezone else 2*(gz[g][zb]-gz[g][za]+1)
+                    d=pen(a,lc[a]-cs,lr[a]-rs)+pen(b,lc[b]+cs,lr[b]+rs)-pa-pb+gd
+                    if (b!=tabu[s] or it>=until[s] or value+d<best_v-1e-9) and d<bd:
+                        bd=d;chosen=(b,-1)
+                    # Swaps repair tight resources without requiring any empty slot.
+                    if len(on[b])>12: others=rnd.sample(tuple(on[b]),12)
+                    else: others=on[b]
+                    for t in others:
+                        if a not in dom[t]: continue
+                        ct,rt=cpu[t],ram[t]; h=group[t]
+                        dd=pen(a,lc[a]-cs+ct,lr[a]-rs+rt)+pen(b,lc[b]+cs-ct,lr[b]+rs-rt)-pa-pb
+                        if not samezone and g!=h:
+                            dd+=gd
+                            if h>=0: dd+=2*(gz[h][za]-gz[h][zb]+1)
+                        if (b==tabu[s] and it<until[s] or a==tabu[t] and it<until[t]) and value+dd>=best_v-1e-9:continue
+                        if dd<bd:bd=dd;chosen=(b,t)
+                if chosen is None:break
+                b,t=chosen
+                put(s,b);tabu[s]=a;until[s]=it+rnd.randrange(5,13)
+                if t>=0:put(t,a);tabu[t]=b;until[t]=it+rnd.randrange(5,13)
+            if self._initial_valid(p):return p
+            restart+=1
+        return None
+
+    def prepare_initial_placement(self):
+        """[GREEDY] Emit immediately, then spend a bounded budget on better starts."""
+        self._init_domains()
+        best, cost = None, float('inf')
+        deadline = min(now() + .10, .20, SA_END - .05)
+        def consider(p):
+            nonlocal best,cost
+            if self._initial_valid(p):
+                v=self.placement_cost(p)
+                if v < cost:
+                    best,cost=p,v
+                    self.emit(p)
+        attempt=0
+        while now()<deadline and attempt<64:
+            # Four genuinely different deterministic starts; then noisy starts.
+            noise=0 if attempt<4 else (.08,.20,.45,.8)[(attempt//4)%4]
+            consider(self.construct_greedy(noise,attempt))
+            attempt+=1
+        if best is None:
+            consider(self._exact_slack_start(min(SA_END-.10, max(now()+.5, 1.0))))
+        if best is None:
+            consider(self._feasibility_start(min(SA_END-.10, max(now()+.5, 1.1))))
+        if best is None:
+            # A different stochastic process, not thousands of identical greedies.
+            consider(self._feasibility_start(SA_END-.10))
+        if best is None:
+            return None
+        self.initial_placement=best
+        self.best['pos']=best[:]
+        return best
+
+    def initial_descent(self):
+        """[COLD] Strictly downhill QUBO polishing before the original SA schedule."""
+        self.load(self.initial_placement)
+        self.best['E']=self.E[0]
+        self.best['pos']=self.pos[:]
+        if not self.movable:return
+        deadline=min(.42, now()+.17, SA_END-.05)
+        if now()>=deadline:return
+        # All existing proposals; accept only strict improvements. No thermal steps.
+        moves=(self._propose_best,self._propose_swap,self._propose_flow,
+               self._propose_best,self._propose_close,self._propose_three_way,
+               self._propose_best,self._propose_block,self._propose_ejection)
+        i=0; last=now(); record=self.best['E']
+        while now()<deadline:
+            if not(i&31):
+                if self.best['E']<record-1e-9:record=self.best['E'];last=now()
+                elif now()-last>.045:break
+            fn=moves[i%len(moves)];i+=1
+            if fn==self._propose_flow and not self.flow_pairs:continue
+            p=fn()
+            if p is not None and p[0]<-1e-9:self._commit(p)
+        self.initial_placement=self.best['pos'][:]
+        if not self.best['printed'] and self.output_state['count']<240:
+            self.emit(self.initial_placement)
 
     def build_qubo(self):
         """[MODEL] Сборка модели QUBO"""
@@ -594,7 +875,7 @@ class CloudSolver:
             self._refresh_pen(n)
 
     def _commit(self, move):
-        """Flat proposal (dE, s, m, ...). Validated final plan, unique services.
+        """[SEARCH] Flat proposal (dE, s, m, ...). Validated final plan, unique services.
         Only accepted moves enter here; no intermediate report. All search
         proposals start/end resource-feasible. Cyclic moves may temporarily
         exceed capacities during the private commit, but not at its boundary.
@@ -608,7 +889,7 @@ class CloudSolver:
         self.report()
 
     def _virtual_reloc(self, state, s, m):
-        """Update only the five scratch structures used by CLOSE/OPEN.
+        """[SEARCH] Update only the five scratch structures used by CLOSE/OPEN.
         No working sets, y bits, energy, best or resource caches are touched.
         """
         pos, cnt, lc, lr, groups = state
@@ -634,7 +915,7 @@ class CloudSolver:
         return dE <= 0 or self.rnd.random() < math.exp(-dE / max(temperature, 1e-12))
 
     def _propose_random(self):
-        """Random single relocation; called only when movable is nonempty."""
+        """[SEARCH] Random single relocation; called only when movable is nonempty."""
         rnd = self._rnd
         s = self.movable[int(rnd() * self._nm)]
         allowed, count, cpu, ram = self._choices[s]
@@ -646,7 +927,7 @@ class CloudSolver:
         return self._reloc_dE(s, m), s, m
 
     def _kick(self, movable, count):
-        """Original forced random relocation; uses the same commit."""
+        """[SEARCH] Original forced random relocation; uses the same commit."""
         if not movable:
             return
         for _ in range(int(count)):
@@ -710,7 +991,7 @@ class CloudSolver:
             return best_d, s, best_m
 
     def _propose_close(self):
-        """Same greedy evacuation order; accumulate exact sequential ΔE."""
+        """[SEARCH] Same greedy evacuation order; accumulate exact sequential ΔE."""
         cnt = self.cnt
         used = [k for k in range(self.N) if cnt[k] > 0]
         if len(used) < 2:
@@ -797,6 +1078,7 @@ class CloudSolver:
         return move
 
     def _propose_swap(self):
+        """[SEARCH]"""
         rnd = self._rnd
         s = self.movable[int(rnd() * self._nm)]
         n = self.pos[s]
@@ -820,7 +1102,7 @@ class CloudSolver:
 
     # New moves only: none of these methods runs on an old-operator iteration.
     def _plan_move(self, plan):
-        """Strict final feasibility and exact QUBO delta; return flat proposal.
+        """[SEARCH] Strict final feasibility and exact QUBO delta; return flat proposal.
         Precondition: resource-feasible working state (the SA invariant).
         plan contains distinct services, each with a final destination.
         """
@@ -873,7 +1155,7 @@ class CloudSolver:
         return move
 
     def _propose_three_way(self):
-        """Two services on A exchange with one on B; at most 3 samples."""
+        """[SEARCH] Two services on A exchange with one on B; at most 3 samples."""
         if self._nm < 3 or self.n_over:
             return None
         rnd, pos, on, cnt = self._rnd, self.pos, self.on, self.cnt
@@ -907,7 +1189,7 @@ class CloudSolver:
         return None
 
     def _chain_targets(self, s, state, destinations, limit=3, blocked=False, forbidden_zone=-1):
-        """Bounded ranked destinations. Prefer direct fits for ejected services."""
+        """[SEARCH] Bounded ranked destinations. Prefer direct fits for ejected services."""
         pos, cnt, lc, lr, gz = state
         n = pos[s]
         c, r = self.service_cpu[s], self.service_ram[s]
@@ -937,7 +1219,7 @@ class CloudSolver:
 
     def _repair_chain(self, plan, state, s, m, max_moves, budget, deadline,
                       destinations=None, min_extra=0, avoid_swap=False):
-        """Apply a root to SCRATCH, repair deficits by bounded DFS.
+        """[SEARCH] Apply a root to SCRATCH, repair deficits by bounded DFS.
         Success retains scratch changes; failure restores scratch and plan.
         Previously planned services are immutable. Global state is read-only.
         """
@@ -1019,7 +1301,7 @@ class CloudSolver:
         return result
 
     def _propose_ejection(self):
-        """Capacity-blocked root, 2–4 relocations; ordinary swaps excluded."""
+        """[SEARCH] Capacity-blocked root, 2–4 relocations; ordinary swaps excluded."""
         if not self._nm or self.n_over:
             return None
         deadline = min(SA_END, now() + 0.0007)
@@ -1077,7 +1359,7 @@ class CloudSolver:
         return None
 
     def _select_block(self):
-        """Grow a small flow/node/replica neighborhood incrementally."""
+        """[SEARCH] Grow a small flow/node/replica neighborhood incrementally."""
         if self._nm < 4:
             return []
         size = min(self._nm, self.rnd.randrange(4, 7))
@@ -1108,7 +1390,7 @@ class CloudSolver:
         return block
 
     def _search_block(self, block, deadline, max_states=112):
-        """Incremental objective in bounded DFS; exact plan validation ONCE.
+        """[SEARCH] Incremental objective in bounded DFS; exact plan validation ONCE.
         External flow costs cached per service/destination; internal pairs,
         activation and replica feasibility incorporated as assignments are made.
         """
@@ -1206,11 +1488,12 @@ class CloudSolver:
         return move if move is not None and move[0] < -1e-9 else None
 
     def _propose_block(self):
+        """[SEARCH]"""
         deadline = min(SA_END, now() + 0.001)
         return self._search_block(self._select_block(), deadline)
 
     def _close_ejection_from(self, n, deadline):
-        """Evacuate n to previously active nodes, sharing the bounded repair DFS."""
+        """[SEARCH] Evacuate n to previously active nodes, sharing the bounded repair DFS."""
         if self.n_over or not self.cnt[n] or self.cnt[n] > 12:
             return None
         destinations = {m for m in range(self.N) if m != n and self.cnt[m]}
@@ -1244,6 +1527,7 @@ class CloudSolver:
         return self._plan_move(plan)
 
     def _propose_close_ejection(self):
+        """[SEARCH]"""
         deadline = min(SA_END, now() + 0.0015)
         # Choose from light active nodes; keep randomness rather than always
         # hammering the same impossible evacuation.
@@ -1255,7 +1539,7 @@ class CloudSolver:
         return self._close_ejection_from(n, deadline)
 
     def _compile_schedule(self):
-        """Four CDFs; disabled operators are never looked up or called."""
+        """[SEARCH] Four CDFs; disabled operators are never looked up or called."""
         if len(MOVE_WEIGHTS) != 4:
             raise ValueError("four phase weight rows required")
         schedules = []

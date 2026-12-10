@@ -8,13 +8,17 @@
 Тесты на сравнения на открытых датасетах (результат [`results/`](./results/))
 
 ```bash
-scripts/test_solver.py --n 8 --m 4 --seed-start 41000 BASE05 base/05_solution.py BASE05-all vibe/solution_gpt_05_all.py
+python scripts/test.py \
+    BASE07 base/07_solution.py \
+    DEV solution.py \
+    --suite train \
+    --n 8 --m 1 --seed-start 48400
 ```
 
 Стресс-тесты на робастность (результат [`stress/results/`](./stress/results/))
 
 ```bash
-stress/stress.py BASE05 base/05_solution.py BASE05-all vibe/solution_gpt_05_all.py
+python stress/stress.py BASE05 base/05_solution.py BASE05-all vibe/solution_gpt_05_all.py
 ```
 
 ## Задача
@@ -267,8 +271,8 @@ flowchart LR
     B --> C["Жадный поиск\nprepare_initial_placement"]
     C --> D(["Сборка модели\nbuild_qubo"])
     D --> E("Инициализировать\ninit_search_state")
-    E --> F("Отжиг\nannealing")
-
+    E --> G("Холодная доводка\ninitial_descent")
+    G --> F("Отжиг\nannealing")
 ```
 
 ### Масштаб и штрафы
@@ -299,10 +303,48 @@ $P_{\text{link},n} = \text{activation}_n + 1$
 
 > Целиком и полностью отдается на откуп LLM
 
-- `BASE01`-`BASE02`: `random_noise_greedy` поиск первого доступного решения, claude sonnet
-- `BASE03`+: поиск лучшего решения из 8 запусков (fallback на `random_noise_greedy`), релизация GLM, интеграция GPT
+- `BASE01`-`BASE02`: `random_noise_greedy` поиск первого доступного решения, Сlaude Sonnet 5.5
+- `BASE03`-`BASE07`: поиск лучшего решения из 8 запусков (fallback на `random_noise_greedy`), релизация GLM 5.3, интеграция GPT-5.6 Luna
+- `BASE08`+: многоступенчатый поиск, основной greedy и два резервных алгоритма, реализация GPT-6.2
 
-### Отжиг (`BASE01`-`BASE02`)
+#### Жадный поиск (`BASE08`+)
+
+Основной алгоритм:
+
+- `construct_greedy` — поиск лучшего размещения из 64 попыток
+  (не более 100 мс). Используются четыре варианта порядка
+  размещения сервисов. При выборе узла учитываются стоимость
+  потоков, активация, баланс ресурсов и ограничения репликации.
+
+Если greedy не нашел ни одного допустимого размещения,
+последовательно запускаются резервные алгоритмы (fallback):
+
+- `_exact_slack_start` — поиск точного покрытия (Algorithm X)
+  для случая полного исчерпания CPU и RAM.
+- `_feasibility_start` — поиск допустимого размещения через
+  временные нарушения ограничений, переносы, обмены,
+  tabu-память и рестарты. Сначала запускается с коротким
+  бюджетом, при неудаче — на оставшееся время.
+
+Каждое улучшение допустимого размещения сразу выводится судье.
+
+### Начальная доводка (`BASE08`+)
+
+После построения QUBO и инициализации
+состояния выполняется `initial_descent` — холодный локальный
+поиск с использованием существующих операторов отжига.
+Операторы вызываются циклически, принимаются только ходы
+с отрицательным приращением энергии QUBO (без Метрополиса).
+Бюджет — до 170 мс с абсолютной отсечкой 0,42 с.
+При стагнации поиск завершается досрочно.
+Лучшее найденное размещение становится начальным
+состоянием для основного отжига.
+
+### Отжиг
+
+Основная идея - считать $\Delta E$ изменение энергии при определенных ходах - изменениях переменных согласно предметной области.
+
+#### Отжиг (`BASE01`-`BASE02`)
 
 ```mermaid
 flowchart TD
@@ -322,7 +364,7 @@ flowchart TD
 
 ```
 
-### Отжиг (`BASE03`)
+#### Отжиг (`BASE03`)
 
 ```mermaid
 flowchart TD
@@ -345,7 +387,7 @@ flowchart TD
 
 ```
 
-### Отжиг (`BASE04`)
+#### Отжиг (`BASE04`)
 
 ```mermaid
 flowchart TD
@@ -387,7 +429,7 @@ flowchart TD
 
 ```
 
-### Отжиг (`BASE05`)
+#### Отжиг (`BASE05`)
 
 ```mermaid
 flowchart TD
@@ -441,7 +483,7 @@ flowchart TD
     style MOVES fill:#161b22,stroke:#58a6ff,stroke-width:1px
 ```
 
-### Отжиг (`BASE06`)
+#### Отжиг (`BASE06`+)
 
 ```mermaid
 flowchart TD
