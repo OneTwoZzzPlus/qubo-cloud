@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import itertools
 import json
 import math
 import os
@@ -7,14 +8,19 @@ import sys
 import time
 from bisect import bisect_right
 
-SEED = int(os.environ.get("QUBO_SEED") or os.environ.get("SOLVER_SEED") or "467335")
+# [INIT] Один поток BLAS в соответствии с лимитом судьи.
+for _key in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ[_key] = '1'
 T0_PROC = time.perf_counter()
-SA_END = 9.5
+import numpy as np
+
+SEED = int(os.environ.get("QUBO_SEED") or os.environ.get("SOLVER_SEED") or "467335")
+SA_END = 9.15
 now = lambda: time.perf_counter() - T0_PROC
 
 
-# Percentages in original selection order. Zero-weight extensions cost no
-# iterations. Add _propose_<name> and set its weight to enable an operator.
+# Проценты в исходном порядке выбора. Операторы с нулевым весом не расходуют
+# итерации. Для включения оператора добавьте _propose_<name> и задайте его вес.
 MOVE_NAMES = ("flow", "swap", "best", "close", "open", "ejection",
               "three_way", "block", "close_ejection", "random")
 MOVE_WEIGHTS = (
@@ -24,12 +30,21 @@ MOVE_WEIGHTS = (
     (15, 12, 25, 0,  0, .16, .8,  .24, 0, 46.80),
 )
 
-class CloudSolver:
+class PopulationCloudSolver:
+    """[INIT]
+    Блочная heat-bath QUBO: one-hot биты размещения, биты активации и двоичные
+    остатки CPU/RAM. Остатки и активация минимизируются аналитически; целые
+    группы реплик меняются одновременно. Реплики занимают разные зоны, поэтому
+    внутренние потоки группы постоянны. Адаптивные ресурсные штрафы допускают
+    временные нарушения; выводятся только независимо проверенные решения.
+    """
+
     def __init__(self, instance: dict):
+        """[INIT] Инициализация и последовательный запуск исходных стадий POP01."""
         self.rnd = random.Random(SEED)
         self.best = {"E": float("inf"), "pos": None, "printed": True}
         self.output_state = {"count": 0, "time": 0.0}
-        
+
         self.prepare_instance(instance)
         self.prepare_penalty()
         if self.prepare_initial_placement() is None:
@@ -38,58 +53,58 @@ class CloudSolver:
         self.init_search_state()
         self.initial_descent()
         self.annealing()
-    
+
     def emit(self, placement):
-        """Отдаем решение судье"""
+        """[OUTPUT] Отдаём решение судье."""
         plt = {
-            self.services[s]["id"]: self.nodes[placement[s]]["id"] 
+            self.services[s]["id"]: self.nodes[placement[s]]["id"]
             for s in range(self.S)
         }
         print(json.dumps({"placement": plt}), flush=True)
         self.output_state["count"] += 1
         self.output_state["time"] = now()
         self.best["printed"] = True
-    
+
     def prepare_instance(self, instance: dict):
-        """Распаковочка данных (словари -> матрицы, массивы и индексы)"""
-        
+        """[INPUT] Распаковочка данных (словари -> матрицы, массивы и индексы)."""
+
         # Ноды и сервисы
         self.nodes, self.services = instance["nodes"], instance["services"]
         self.N, self.S = len(self.nodes), len(self.services)
         self.node_index = {n["id"]: i for i, n in enumerate(self.nodes)}        # ID->index по нодам
         self.service_index = {s["id"]: i for i, s in enumerate(self.services)}  # ID->index по сервисам
-        self.node_cpu = [n["cpu"] for n in self.nodes]                          # node index -> CPU
-        self.node_ram = [n["ram"] for n in self.nodes]                          # node index -> RAM
-        self.activation_cost = [n["activation_cost"] for n in self.nodes]       # node index -> activation_cost
-        self.service_cpu = [s["cpu"] for s in self.services]                    # service index -> CPU
-        self.service_ram = [s["ram"] for s in self.services]                    # service index -> RAM
-        
-        # service index -> cписок node indexes, на которые можно поставить сервис
+        self.node_cpu = [n["cpu"] for n in self.nodes]                          # индекс ноды -> CPU
+        self.node_ram = [n["ram"] for n in self.nodes]                          # индекс ноды -> RAM
+        self.activation_cost = [n["activation_cost"] for n in self.nodes]       # индекс ноды -> activation_cost
+        self.service_cpu = [s["cpu"] for s in self.services]                    # индекс сервиса -> CPU
+        self.service_ram = [s["ram"] for s in self.services]                    # индекс сервиса -> RAM
+
+        # индекс сервиса -> список индексов допустимых нод
         self.allowed = [[self.node_index[a] for a in s["allowed_nodes"] if a in self.node_index] for s in self.services]
         self.allowed_set = [set(a) for a in self.allowed]   # хешовая версия под in
         self.movable = [s for s in range(self.S) if len(self.allowed[s]) > 1]
-        
+
         # Зоны
         self.zones_list = sorted({n["zone"] for n in self.nodes})
         self.zone_index = {z: i for i, z in enumerate(self.zones_list)}         # ID->index по зонам
-        self.zone_of_node = [self.zone_index[n["zone"]] for n in self.nodes]         # node index -> zoneID
+        self.zone_of_node = [self.zone_index[n["zone"]] for n in self.nodes]         # индекс ноды -> индекс зоны
         self.Z = len(self.zones_list)
-        
+
         # Группы реплик
         self.group_index = {}             # ID->index по группам
-        self.group_of_service = []        # service index -> group index or -1
+        self.group_of_service = []        # индекс сервиса -> индекс группы или -1
         for s in self.services:
             g = s.get("replica_group")
-            self.group_of_service.append(-1 if g is None else 
+            self.group_of_service.append(-1 if g is None else
                                     self.group_index.setdefault(g, len(self.group_index)))
         self.G = len(self.group_index)
-        
+
         # Матрица стоимости размещения пары сервисов
         # W[n][m] = стоимость разместить S1 на n и S2 на m
         self.same, self.cross = instance["same_zone_rate"], instance["cross_zone_rate"]
         self.W = [[0 if n == m else (self.same if self.zone_of_node[n] == self.zone_of_node[m] else self.cross)
                 for m in range(self.N)] for n in range(self.N)]
-        
+
         # Агрегированные потоки между парами сервисов
         # volume: S1,S2 -> volume(S1,S2) = flow(S1,S2)+flow(S2,S1)
         self.volume = {}
@@ -111,15 +126,15 @@ class CloudSolver:
             total_volume += abs(v)
             self.cum_volume.append(total_volume)
         self.total_volume = total_volume
-    
+
     def prepare_penalty(self):
-        """[MODEL] Оцениваем масштаб и штрафы на горячую""" 
-        
-        # Оценка масштаба: максимум по стоимости активации 
+        """[MODEL] Оцениваем масштаб и штрафы на горячую"""
+
+        # Оценка масштаба: максимум по стоимости активации
         # и всем сетевым взаимодействиям для одного сервиса
         maxdeg = max([sum(v for _, v in self.adjacency[s]) for s in range(self.S)] + [0])
         self.Mscale = max(self.activation_cost) + maxdeg * max(self.same, self.cross)
-        
+
         # Оценка штрафов
         base_penalty = int(4 * self.Mscale) + 1
         # Штраф за нарушение: распределенность нод группы реплик по зонам
@@ -128,10 +143,10 @@ class CloudSolver:
         self.P_assign = base_penalty
         # Штраф за нарушение: превышение CPU и RAM
         self.P_resources = 2 * base_penalty
-        
+
         # Штрафы: ограничения размещения сервиса на мертвой ноде
         self.P_link = [self.activation_cost[n] + 1 for n in range(self.N)]
-    
+
     def placement_cost(self, placement):
         """[GREEDY] Целевая стоимость допустимого размещения: activation + flows."""
         active = set(placement)
@@ -143,7 +158,7 @@ class CloudSolver:
         return cost
 
     def _init_domains(self):
-        """[GREEDY] Private initialization data; never changes the QUBO domains."""
+        """[GREEDY] Внутренние данные инициализации; домены QUBO не меняются."""
         ac, ar = self.node_cpu, self.node_ram
         c, r = self.service_cpu, self.service_ram
         self._idom = [tuple(n for n in self.allowed[s] if c[s] <= ac[n]
@@ -161,6 +176,7 @@ class CloudSolver:
                 self._igroups[g].append(s)
 
     def _initial_valid(self, p):
+        """[GREEDY] Проверка допустимости полного размещения."""
         if p is None or len(p) != self.S:
             return False
         c, r = [0] * self.N, [0] * self.N
@@ -181,7 +197,7 @@ class CloudSolver:
         return True
 
     def construct_greedy(self, noise, variant=0):
-        """[GREEDY] Cost-aware portfolio: constrained, flow-frontier, or packing order."""
+        """[GREEDY] Портфель с учётом стоимости: ограниченный порядок, фронт потоков или упаковка."""
         p = [-1] * self.S
         c, r = self.node_cpu[:], self.node_ram[:]
         counts = [0] * self.N
@@ -189,14 +205,14 @@ class CloudSolver:
         dom, size, deg = self._idom, self._isize, self._ideg
         cpu, ram, zone, group = self.service_cpu, self.service_ram, self.zone_of_node, self.group_of_service
         rnd = self.rnd.random
-        # Cost scale per service, not the most expensive service in the instance.
+        # Масштаб стоимости отдельного сервиса, а не самого дорогого сервиса экземпляра.
         typical = max(1, (sum(self.activation_cost) + self.total_volume * max(abs(self.same), abs(self.cross))) / max(1, self.S))
         dmax = max(deg, default=1) or 1
         frontier = [0] * self.S
         jitter = [rnd() for _ in range(self.S)]
         order = list(range(self.S))
         mode = variant % 4
-        # Always prioritize a truly forced service; reserve scarce replica zones.
+        # Приоритет сервисам с единственным назначением; резервируем дефицитные зоны реплик.
         def priority(s):
             g = group[s]
             z = self._izones[s] if g >= 0 else self.N + 1
@@ -214,7 +230,7 @@ class CloudSolver:
             return k + noise * jitter[s]
         pri = [priority(s) for s in order]
         order.sort(key=lambda s: (len(dom[s]) != 1, -pri[s]))
-        # Packing pressure is small for loose instances, stronger for tight ones.
+        # Давление упаковки слабее при свободных ресурсах и сильнее при дефиците.
         util = max(sum(cpu) / max(1, sum(c)), sum(ram) / max(1, sum(r)))
         pressure = (max(0., util - .55) * typical * (1.5 if mode == 2 else .5))
         for i in range(self.S):
@@ -225,7 +241,7 @@ class CloudSolver:
             g = group[s]
             cs, rs = cpu[s], ram[s]
             used_mask = masks[g] if g >= 0 else 0
-            # Cache placed-neighbor traffic by node and zone.
+            # Кэшируем потоки размещённых соседей по нодам и зонам.
             nf, zf = {}, {}
             for t, v in self.adjacency[s]:
                 q = p[t]
@@ -238,23 +254,23 @@ class CloudSolver:
                 if c[n] < cs or r[n] < rs or used_mask & (1 << zone[n]):
                     continue
                 if g >= 0:
-                    # Do not consume the last available zone of another unplaced replica.
+                    # Не занимаем последнюю доступную зону другой ещё не размещённой реплики.
                     taken = used_mask | (1 << zone[n])
                     if any(t != s and p[t] < 0 and not (self._izmask[t] & ~taken)
                            for t in self._igroups[g]):
                         continue
-                # The omitted cross*sum(volume) is constant over candidate nodes.
+                # Опущенное слагаемое cross*sum(volume) одинаково для всех нод-кандидатов.
                 f = (self.same - self.cross) * zf.get(zone[n], 0) - self.same * nf.get(n, 0)
                 if not counts[n]:
-                    # Amortized opening encourages useful large nodes, with a
-                    # conservative full-price portfolio member as well.
+                    # Амортизированная активация способствует выбору полезных крупных нод;
+                    # в портфеле есть также консервативный вариант с полной стоимостью.
                     opening = self.activation_cost[n]
                     if mode != 0:
                         fill = max(cs / max(1, c[n]), rs / max(1, r[n]))
                         opening *= .25 + .75 * fill
                     f += opening
                 if pressure:
-                    # Protect the scarce dimension; complement CPU-heavy and RAM-heavy loads.
+                    # Защищаем дефицитный ресурс; сочетаем нагрузки с высоким CPU и RAM.
                     fc = (c[n] - cs) / max(1, self.node_cpu[n])
                     fr = (r[n] - rs) / max(1, self.node_ram[n])
                     f += pressure * (abs(fc - fr) + (.2 * (fc + fr) if mode == 2 else 0))
@@ -276,9 +292,10 @@ class CloudSolver:
         return p
 
     def _exact_slack_start(self, deadline):
-        """[GREEDY] Bounded exact cover for globally saturated CPU and RAM. Generate
-        node packs via a last-pair sum index; use bitset Algorithm X with
-        node/service primary and replica-zone secondary constraints."""
+        """[GREEDY] Ограниченный поиск точного покрытия при полном исчерпании CPU и RAM.
+        Генерация наборов через индекс суммы последней пары; битовый Algorithm X
+        с первичными ограничениями нод/сервисов и вторичными ограничениями группа–зона.
+        """
         if (sum(self.service_cpu)!=sum(self.node_cpu) or sum(self.service_ram)!=sum(self.node_ram)
                 or self.S>85 or self.N>24 or any(c<=0 or r<=0 for c,r in zip(self.service_cpu,self.service_ram))):
             return None
@@ -313,12 +330,12 @@ class CloudSolver:
                 if c<3*mn_c or r<3*mn_r:return
                 for j in range(i,k-2):
                     if C[j]>c-2*mn_c or R[j]>r-2*mn_r or gm&G[j]:continue
-                    # Recurse only to packs with >=3 services in total;
-                    # at deeper levels only the last-pair branch is needed.
+                    # Рекурсивно строим наборы минимум из трёх сервисов;
+                    # на следующих уровнях достаточно ветки поиска последней пары.
                     enum(j+1,c-C[j],r-R[j],mask|B[j],gm|G[j])
                     if aborted:return
-            # Only singles at the root and pairs at every prefix: each pack
-            # is generated exactly once, in increasing order of indices.
+            # Одиночные сервисы только в корне, пары на каждом префиксе: каждый набор
+            # генерируется ровно один раз, в порядке возрастания индексов.
             if self.node_cpu[n]==0 and self.node_ram[n]==0:packs=[(0,0)]
             else:enum(0,self.node_cpu[n],self.node_ram[n],0,0)
             enum=None
@@ -331,7 +348,7 @@ class CloudSolver:
             self.rnd.shuffle(packs)
             rows.extend((n,mask,gm) for mask,gm in packs)
             if len(rows)>60000:return None
-        # Incidence bitsets: primary (nodes, services), secondary (group, zone).
+        # Битовые множества инцидентности: первичные (ноды, сервисы), вторичные (группа, зона).
         primary=[0]*(self.N+self.S);secondary={};rowkeys=[]
         for i,(n,mask,gm) in enumerate(rows):
             bit=1<<i;keys=[n];b=mask;gkeys=[]
@@ -376,14 +393,15 @@ class CloudSolver:
         return p if self._initial_valid(p) else None
 
     def _feasibility_start(self, deadline):
-        """[GREEDY] Separate min-conflicts search on complete assignments. No output
-        or annealing state until all three hard constraints hold."""
+        """[GREEDY] Отдельный min-conflicts поиск на полных назначениях.
+        Нет вывода и состояния отжига, пока не выполнены все три жёстких ограничения.
+        """
         dom, cpu, ram = self._idom, self.service_cpu, self.service_ram
         ac, ar, zone, group = self.node_cpu, self.node_ram, self.zone_of_node, self.group_of_service
         rnd = self.rnd
         if any(not a for a in dom):
             return None
-        # Normalize resource overload by typical service demand, not price.
+        # Нормируем перегрузку типичным запросом сервиса, а не стоимостью.
         wc = self.S / max(1, sum(cpu))
         wr = self.S / max(1, sum(ram))
         def pen(n, c, r):
@@ -403,7 +421,7 @@ class CloudSolver:
                     if g >= 0: gz[g][zone[a]] -= 1
                 p[s] = n; on[n].add(s); lc[n] += cpu[s]; lr[n] += ram[s]
                 if g >= 0: gz[g][zone[n]] += 1
-            # Start from a balanced complete packing, or perturb the best near-feasible state.
+            # Стартуем со сбалансированной полной упаковки или возмущаем лучшее почти допустимое состояние.
             if best_p is not None and restart % 3:
                 for s,n in enumerate(best_p): put(s,n)
                 for s in rnd.sample(range(self.S), min(self.S, max(2, self.S//12))):
@@ -440,7 +458,7 @@ class CloudSolver:
                 if not bad: break
                 s=rnd.choice(bad); a=p[s]; cs,rs=cpu[s],ram[s]; g=group[s]; za=zone[a]
                 pa=pen(a,lc[a],lr[a]); chosen=None; bd=float('inf')
-                # Relocation and two-service exchange, including overloaded intermediate states.
+                # Перенос и обмен двух сервисов, включая промежуточные перегрузки.
                 for b in dom[s]:
                     if b==a: continue
                     zb=zone[b]; pb=pen(b,lc[b],lr[b]); samezone=za==zb
@@ -448,7 +466,7 @@ class CloudSolver:
                     d=pen(a,lc[a]-cs,lr[a]-rs)+pen(b,lc[b]+cs,lr[b]+rs)-pa-pb+gd
                     if (b!=tabu[s] or it>=until[s] or value+d<best_v-1e-9) and d<bd:
                         bd=d;chosen=(b,-1)
-                    # Swaps repair tight resources without requiring any empty slot.
+                    # Обмены устраняют перегрузки без необходимости свободного места для переноса.
                     if len(on[b])>12: others=rnd.sample(tuple(on[b]),12)
                     else: others=on[b]
                     for t in others:
@@ -469,20 +487,22 @@ class CloudSolver:
         return None
 
     def prepare_initial_placement(self):
-        """[GREEDY] Emit immediately, then spend a bounded budget on better starts."""
+        """[GREEDY] Сразу выводим ответ, затем используем ограниченный бюджет для улучшения стартов."""
         self._init_domains()
         best, cost = None, float('inf')
+        self.greedy_pool=[]
         deadline = min(now() + .10, .20, SA_END - .05)
         def consider(p):
             nonlocal best,cost
             if self._initial_valid(p):
                 v=self.placement_cost(p)
+                self.greedy_pool.append((v,p[:]))
                 if v < cost:
                     best,cost=p,v
                     self.emit(p)
         attempt=0
         while now()<deadline and attempt<64:
-            # Four genuinely different deterministic starts; then noisy starts.
+            # Четыре различных детерминированных старта, затем старты с шумом.
             noise=0 if attempt<4 else (.08,.20,.45,.8)[(attempt//4)%4]
             consider(self.construct_greedy(noise,attempt))
             attempt+=1
@@ -491,7 +511,7 @@ class CloudSolver:
         if best is None:
             consider(self._feasibility_start(min(SA_END-.10, max(now()+.5, 1.1))))
         if best is None:
-            # A different stochastic process, not thousands of identical greedies.
+            # Другой стохастический процесс вместо тысяч одинаковых жадных запусков.
             consider(self._feasibility_start(SA_END-.10))
         if best is None:
             return None
@@ -500,14 +520,14 @@ class CloudSolver:
         return best
 
     def initial_descent(self):
-        """[COLD] Strictly downhill QUBO polishing before the original SA schedule."""
+        """[COLD] Строго нисходящая доводка по QUBO перед исходным расписанием SA."""
         self.load(self.initial_placement)
         self.best['E']=self.E[0]
         self.best['pos']=self.pos[:]
         if not self.movable:return
         deadline=min(.42, now()+.17, SA_END-.05)
         if now()>=deadline:return
-        # All existing proposals; accept only strict improvements. No thermal steps.
+        # Используем существующие операторы; принимаем только строгие улучшения, без тепловых ходов.
         moves=(self._propose_best,self._propose_swap,self._propose_flow,
                self._propose_best,self._propose_close,self._propose_three_way,
                self._propose_best,self._propose_block,self._propose_ejection)
@@ -525,91 +545,25 @@ class CloudSolver:
             self.emit(self.initial_placement)
 
     def build_qubo(self):
-        """[MODEL] Сборка модели QUBO"""
-        
-        # Индексы логических переменных модели
-        self.xv = []
-        number_of_x = 0
-        for s in range(self.S):
-            d = {}
-            for n in self.allowed[s]:
-                d[n] = number_of_x
-                number_of_x += 1
-            self.xv.append(d)
-        self.yv = [number_of_x + n for n in range(self.N)]
-        
-        # Разряженные коэффициенты QUBO
-        self.lin = [0] * (number_of_x + self.N)       # линейные
-        self.rows = [{} for _ in range(number_of_x)]  # квадратичные
-        
-        # E_activation (стоимость активации нод)
-        for n in range(self.N):
-            self.lin[self.yv[n]] = self.activation_cost[n]
-              
-        # E_assign (одна нода на сервис) + E_link (сервис на мертвой ноде)          
-        for s in range(self.S):
-            ids = [self.xv[s][n] for n in self.allowed[s]]
-            for n in self.allowed[s]:
-                i = self.xv[s][n]
-                self.lin[i] = -self.P_assign + self.P_link[n]
-                self.rows[i][self.yv[n]] = -self.P_link[n]
-            for a in range(len(ids)):
-                ra = self.rows[ids[a]]
-                for b in range(a + 1, len(ids)):
-                    ra[ids[b]] = 2 * self.P_assign
-                    self.rows[ids[b]][ids[a]] = 2 * self.P_assign
-        
-        # E_flows (стоимость сетевого взаимодействия сервисов)
-        for (s, t), v in self.volume.items():
-            ds, dt = self.xv[s], self.xv[t]
-            for n in self.allowed[s]:
-                i = ds[n]
-                ri = self.rows[i]
-                Wn = self.W[n]
-                for m in self.allowed[t]:
-                    c = v * Wn[m]
-                    if c:
-                        j = dt[m]
-                        ri[j] = ri.get(j, 0) + c
-                        rj = self.rows[j]
-                        rj[i] = rj.get(i, 0) + c
-        
-        # Группировка сервисов
+        """[MODEL] Неявная QUBO: коэффициенты потоков хранятся в volume и W.
+        Назначение one-hot, y и slack минимизированы аналитически. Состав
+        модели и вычисление ΔE не меняются; матрица Q не материализуется.
+        """
         members = {}
-        for s in range(self.S):
-            if self.group_of_service[s] >= 0:
-                members.setdefault(self.group_of_service[s], []).append(s)
-        # E_replicas (штраф для пар группы в одной зоне)
-        for mem in members.values():
-            for a in range(len(mem)):
-                for b in range(a + 1, len(mem)):
-                    s, t = mem[a], mem[b]
-                    for n in self.allowed[s]:
-                        i = self.xv[s][n]
-                        for m in self.allowed[t]:
-                            if self.zone_of_node[n] == self.zone_of_node[m]:
-                                j = self.xv[t][m]
-                                self.rows[i][j] = self.rows[i].get(j, 0) + self.P_replica
-                                self.rows[j][i] = self.rows[j].get(i, 0) + self.P_replica
-        
-        # Список взаимодействующих сервисов для оптимизации поиска
-        # rel[s] -> соседи по потокам и сервисы той же группы реплик
-        self.rel = [{t for t, _ in self.adjacency[s]} for s in range(self.S)]
-        for mem in members.values():
-            for s in mem:
-                self.rel[s].update(t for t in mem if t != s)
-        self.rel = [list(r_) for r_ in self.rel]
+        for s, g in enumerate(self.group_of_service):
+            if g >= 0:
+                members.setdefault(g, []).append(s)
         self.replica_neighbors = [[] for _ in range(self.S)]
         for mem in members.values():
             for s in mem:
                 self.replica_neighbors[s] = [t for t in mem if t != s]
-    
+
     def group_energy(self, L, su, cap):
         """[MODEL] Энергия ограничения E_CPU / E_RAM для одного ресурса одного узла
         P_res*(sum w x + sum 2^k u - CAP)^2"""
         d = L + su - cap
         return self.P_resources * d * d
-    
+
     def load(self, p):
         """[MODEL] Загрузка состояния поиска из размещения p"""
 
@@ -653,27 +607,10 @@ class CloudSolver:
         self.E[0] = self.full_energy()
 
     def full_energy(self):
-        """[MODEL] Полная QUBO-энергия текущего one-hot состояния."""
-        e = self.P_assign * self.S
-        for n in range(self.N):
-            if self.zy[n]:
-                e += self.lin[self.yv[n]]
-        for s in range(self.S):
-            n = self.pos[s]
-            i = self.xv[s][n]
-            e += self.lin[i]
-            if self.zy[n]:
-                e += self.rows[i].get(self.yv[n], 0)
-            for t in self.rel[s]:
-                if t > s:
-                    j = self.xv[t][self.pos[t]]
-                    e += self.rows[i].get(j, 0)
-        for n in range(self.N):
-            cap = self.node_cpu[n]
-            e += self.group_energy(self.Lc[n], max(0, cap - self.Lc[n]), cap)
-            cap = self.node_ram[n]
-            e += self.group_energy(self.Lr[n], max(0, cap - self.Lr[n]), cap)
-        return e
+        """[MODEL] Точная энергия QUBO на one-hot с оптимальными y и slack."""
+        return (self.placement_cost(self.pos)
+                + self.P_replica * self.replica_conflict_count[0]
+                + sum(self._node_penalty(n, self.Lc[n], self.Lr[n]) for n in range(self.N)))
 
     def init_search_state(self):
         """[SEARCH] Инициализация ядра поиска"""
@@ -685,13 +622,13 @@ class CloudSolver:
         self.zy = [0] * self.N
         # cnt[нода] = число сервисов на ноде (оптимизация ходов на разборе y-битов)
         self.cnt = [0] * self.N
-        
+
         # CPU / RAM: рабочие загрузки, изменяются только при commit/load
         self.Lc, self.Lr = [0] * self.N, [0] * self.N     # текущая загрузка
         # Кэш ресурсного штрафа узлов и число перегруженных узлов
         self.pen = [0.0] * self.N
         self.n_over = 0
-        
+
         # Количество реплик каждой группы в каждой зоне
         self.group_zone_counts = [[0] * self.Z for _ in range(self.G)]
         # Количество конфликтующих пар реплик
@@ -699,22 +636,22 @@ class CloudSolver:
         # Текущая энергия
         self.E = [0.0]
         self._view = (self.pos, self.cnt, self.Lc, self.Lr, self.group_zone_counts)
-        # Immutable selection metadata (no dynamic state to synchronize).
+        # Неизменяемые данные выбора (синхронизация динамического состояния не нужна).
         self._choices = [(a, len(a), c, r) for a, c, r in
                          zip(self.allowed, self.service_cpu, self.service_ram)]
         self._nm = len(self.movable)
         self._rnd = self.rnd.random
-        # Integer accumulation is faster and exactly equivalent to the old
-        # floating accumulation when all intermediate sums fit in 53 bits.
+        # Целочисленное суммирование быстрее и точно эквивалентно прежнему
+        # суммированию с плавающей точкой, если промежуточные суммы помещаются в 53 бита.
         integer_flows = (type(self.same) is int and type(self.cross) is int
                          and all(type(v) is int for v in self.volume.values()))
         self._flow_zero = (0 if integer_flows and
                            2 * self.total_volume * (abs(self.same) + abs(self.cross)) <= 2**53
                            else 0.0)
-        # Bounded lookup cache: same W[m][q] - W[n][q], computed once.
+        # Ограниченный кэш разностей W[m][q] - W[n][q], вычисляемых один раз.
         self.Wdiff = ([[tuple(b - a for a, b in zip(wn, wm)) for wm in self.W]
                        for wn in self.W] if self.N <= 32 else None)
-    
+
     def report(self):
         """[SEARCH] Сохранение лучшего допустимого размещения"""
         if self.replica_conflict_count[0] == 0 and self.E[0] < self.best["E"] - 1e-9:
@@ -783,8 +720,8 @@ class CloudSolver:
                 dE += self.P_replica * (gz[zm] - gz[zn] + 1)
         dE += d
         if self.n_over:
-            # Search starts resource-feasible; keep the exact diagnostic path
-            # for a relocation from a manually loaded overloaded state.
+            # Поиск начинается в допустимом по ресурсам состоянии; сохраняем точный диагностический расчёт
+            # для переноса из загруженного вручную перегруженного состояния.
             lc, lr = self.Lc, self.Lr
             if virtual is not None:
                 _, _, lc, lr, _ = virtual
@@ -875,10 +812,10 @@ class CloudSolver:
             self._refresh_pen(n)
 
     def _commit(self, move):
-        """[SEARCH] Flat proposal (dE, s, m, ...). Validated final plan, unique services.
-        Only accepted moves enter here; no intermediate report. All search
-        proposals start/end resource-feasible. Cyclic moves may temporarily
-        exceed capacities during the private commit, but not at its boundary.
+        """[SEARCH] Плоский план (dE, s, m, ...). Итог проверен, сервисы уникальны.
+        Фиксируются только принятые ходы, без промежуточного отчёта. Начало и конец
+        каждого хода допустимы по ресурсам. Циклические ходы могут временно
+        превышать ресурсы внутри commit, но не на его границах.
         """
         apply = self._apply_reloc
         apply(move[1], move[2])
@@ -889,8 +826,8 @@ class CloudSolver:
         self.report()
 
     def _virtual_reloc(self, state, s, m):
-        """[SEARCH] Update only the five scratch structures used by CLOSE/OPEN.
-        No working sets, y bits, energy, best or resource caches are touched.
+        """[SEARCH] Обновляем только пять временных структур CLOSE/OPEN.
+        Рабочие множества, y-биты, энергия, best и кэши ресурсов не затрагиваются.
         """
         pos, cnt, lc, lr, groups = state
         n = pos[s]
@@ -915,7 +852,7 @@ class CloudSolver:
         return dE <= 0 or self.rnd.random() < math.exp(-dE / max(temperature, 1e-12))
 
     def _propose_random(self):
-        """[SEARCH] Random single relocation; called only when movable is nonempty."""
+        """[SEARCH] Случайный перенос одного сервиса; вызывается только при непустом movable."""
         rnd = self._rnd
         s = self.movable[int(rnd() * self._nm)]
         allowed, count, cpu, ram = self._choices[s]
@@ -927,7 +864,7 @@ class CloudSolver:
         return self._reloc_dE(s, m), s, m
 
     def _kick(self, movable, count):
-        """[SEARCH] Original forced random relocation; uses the same commit."""
+        """[SEARCH] Исходное принудительное случайное возмущение через тот же commit."""
         if not movable:
             return
         for _ in range(int(count)):
@@ -991,7 +928,7 @@ class CloudSolver:
             return best_d, s, best_m
 
     def _propose_close(self):
-        """[SEARCH] Same greedy evacuation order; accumulate exact sequential ΔE."""
+        """[SEARCH] Тот же жадный порядок выселения; суммируем точные последовательные ΔE."""
         cnt = self.cnt
         used = [k for k in range(self.N) if cnt[k] > 0]
         if len(used) < 2:
@@ -1056,7 +993,7 @@ class CloudSolver:
         if anchor < 0:
             return
 
-        # Only the compound proposal uses scratch arrays.
+        # Временные массивы используются только составным ходом.
         state = (self.pos[:], cnt[:], Lc[:], Lr[:],
                  [row[:] for row in self.group_zone_counts])
         pos, _, Lc, Lr, _ = state
@@ -1078,7 +1015,7 @@ class CloudSolver:
         return move
 
     def _propose_swap(self):
-        """[SEARCH]"""
+        """[SEARCH] Предложение обмена двух сервисов."""
         rnd = self._rnd
         s = self.movable[int(rnd() * self._nm)]
         n = self.pos[s]
@@ -1100,11 +1037,10 @@ class CloudSolver:
             return
         return self._swap_dE(s, t), s, m, t, n
 
-    # New moves only: none of these methods runs on an old-operator iteration.
     def _plan_move(self, plan):
-        """[SEARCH] Strict final feasibility and exact QUBO delta; return flat proposal.
-        Precondition: resource-feasible working state (the SA invariant).
-        plan contains distinct services, each with a final destination.
+        """[SEARCH] Строгая проверка итоговой допустимости и точное ΔE QUBO; плоский план.
+        Предусловие: рабочее состояние допустимо по ресурсам (инвариант SA).
+        План содержит различные сервисы, каждый со своим конечным назначением.
         """
         if not plan or self.n_over:
             return None
@@ -1137,8 +1073,8 @@ class CloudSolver:
             if lc[n] > self.node_cpu[n] or lr[n] > self.node_ram[n]:
                 return None
             dE += self.activation_cost[n] * ((cnt[n] + d > 0) - (cnt[n] > 0))
-        # Every changed flow pair once, including pairs internal to the plan.
-        # One-hot assignment/link terms cancel; resource penalties are zero.
+        # Каждую изменённую пару потоков считаем один раз, включая пары внутри плана.
+        # Слагаемые one-hot назначения и связи сокращаются; ресурсные штрафы нулевые.
         W, adj, get = self.W, self.adjacency, plan.get
         for s, m in plan.items():
             old, new = W[pos[s]], W[m]
@@ -1155,7 +1091,7 @@ class CloudSolver:
         return move
 
     def _propose_three_way(self):
-        """[SEARCH] Two services on A exchange with one on B; at most 3 samples."""
+        """[SEARCH] Обмен двух сервисов на A с одним на B; не более трёх проб."""
         if self._nm < 3 or self.n_over:
             return None
         rnd, pos, on, cnt = self._rnd, self.pos, self.on, self.cnt
@@ -1175,7 +1111,7 @@ class CloudSolver:
                 continue
             t = ab[int(rnd() * len(ab))]
             c, r = cpu[s] + cpu[t], ram[s] + ram[t]
-            # Filter the receiving singleton by BOTH net resource changes.
+            # Проверяем принимающий одиночный сервис по ОБОИМ изменениям ресурсов.
             lowc, highc = lc[b] + c - ac[b], ac[a] - lc[a] + c
             lowr, highr = lr[b] + r - ar[b], ar[a] - lr[a] + r
             ba = [u for u in on[b] if a in allowed[u]
@@ -1189,7 +1125,7 @@ class CloudSolver:
         return None
 
     def _chain_targets(self, s, state, destinations, limit=3, blocked=False, forbidden_zone=-1):
-        """[SEARCH] Bounded ranked destinations. Prefer direct fits for ejected services."""
+        """[SEARCH] Ограниченный список ранжированных назначений. Предпочитаем прямые размещения вытесняемых сервисов."""
         pos, cnt, lc, lr, gz = state
         n = pos[s]
         c, r = self.service_cpu[s], self.service_ram[s]
@@ -1206,7 +1142,7 @@ class CloudSolver:
             if blocked and not over:
                 continue
             conflict = g >= 0 and zones[n] != zones[m] and gz[g][zones[m]] > 0
-            # Ranking only: exact energy is computed after the whole chain.
+            # Только ранжирование: точная энергия вычисляется после построения всей цепочки.
             row = self.W[m]
             cost = 0
             for t, v in self.adjacency[s]:
@@ -1219,9 +1155,9 @@ class CloudSolver:
 
     def _repair_chain(self, plan, state, s, m, max_moves, budget, deadline,
                       destinations=None, min_extra=0, avoid_swap=False):
-        """[SEARCH] Apply a root to SCRATCH, repair deficits by bounded DFS.
-        Success retains scratch changes; failure restores scratch and plan.
-        Previously planned services are immutable. Global state is read-only.
+        """[SEARCH] Применяем корневой ход к временному состоянию, устраняем дефициты ограниченным DFS.
+        При успехе сохраняем временные изменения, при неудаче восстанавливаем состояние и план.
+        Уже запланированные сервисы неизменяемы. Глобальное состояние только для чтения.
         """
         pos, _, lc, lr, gz = state
         cpu, ram, ac, ar = self.service_cpu, self.service_ram, self.node_cpu, self.node_ram
@@ -1238,7 +1174,7 @@ class CloudSolver:
             old = pos[a]
             plan[a] = b
             virtual(state, a, b)
-            # A capacity violation can only arise at a planned destination.
+            # Перегрузка возможна только в ноде назначения из плана.
             bad = -1
             for k in plan.values():
                 if lc[k] > ac[k] or lr[k] > ar[k]:
@@ -1248,13 +1184,13 @@ class CloudSolver:
             if bad >= 0:
                 dc, dr = max(0, lc[bad] - ac[bad]), max(0, lr[bad] - ar[bad])
                 blockers = [t for t in self.on[bad] if t not in plan and len(self.allowed[t]) > 1]
-                # Cover both deficits first; no expensive normalization needed.
+                # Сначала покрываем оба дефицита; дорогая нормировка не нужна.
                 blockers.sort(key=lambda t: ((cpu[t] >= dc) + (ram[t] >= dr),
                               min(cpu[t], dc) * max(1, dr) + min(ram[t], dr) * max(1, dc),
                               len(self.allowed[t])), reverse=True)
             else:
-                # With a clean initial state only planned destination zones
-                # can conflict; otherwise scan all groups (rare hot-state case).
+                # При исходном состоянии без конфликтов конфликт возможен только в зонах
+                # назначения из плана; иначе проверяем все группы (редкое горячее состояние).
                 if base_conflicts:
                     conflict = next(((g, z) for g, row in enumerate(gz)
                                      for z, k in enumerate(row) if k > 1), None)
@@ -1268,8 +1204,8 @@ class CloudSolver:
                 if conflict is not None:
                     g, z = conflict
                     if not base_conflicts:
-                        # t above is the incoming replica, its neighbors are
-                        # exactly the other group members.
+                        # t выше — входящая реплика; её соседи —
+                        # остальные сервисы той же группы.
                         members = self.replica_neighbors[t]
                     else:
                         members = range(self.S)
@@ -1297,16 +1233,16 @@ class CloudSolver:
             return False
 
         result = visit(s, m)
-        visit = None  # break recursive closure cycle; release scratch immediately
+        visit = None  # разрываем цикл рекурсивного замыкания; сразу освобождаем временные данные
         return result
 
     def _propose_ejection(self):
-        """[SEARCH] Capacity-blocked root, 2–4 relocations; ordinary swaps excluded."""
+        """[SEARCH] Заблокированный ресурсами корневой ход, 2–4 переноса; обычные обмены исключены."""
         if not self._nm or self.n_over:
             return None
         deadline = min(SA_END, now() + 0.0007)
         rnd = self._rnd
-        # A flow-biased root half the time, random otherwise.
+        # В половине случаев корневой ход направлен по потоку, иначе случаен.
         if self.total_volume > 0 and rnd() < 0.5:
             i = min(len(self.flow_pairs) - 1, bisect_right(self.cum_volume, rnd() * self.total_volume))
             s, t, _ = self.flow_pairs[i]
@@ -1319,9 +1255,9 @@ class CloudSolver:
         targets = self._chain_targets(s, self._view, None, blocked=True)
         if not targets:
             return None
-        # Cheap two-hop path A->B->C, with no scratch copy or recursion.
-        # A->B->A is an ordinary SWAP and is deliberately excluded.
-        # Try only the first ranked blocked root and at most two blockers.
+        # Дешёвая цепочка A->B->C без копирования временного состояния и рекурсии.
+        # A->B->A — обычный SWAP, намеренно исключённый здесь.
+        # Пробуем только первый заблокированный корневой ход и максимум два мешающих сервиса.
         if self.replica_conflict_count[0] == 0:
             m = targets[0]
             old = self.pos[s]
@@ -1347,8 +1283,8 @@ class CloudSolver:
                     break
         state = (self.pos[:], self.cnt[:], self.Lc[:], self.Lr[:],
                  [row[:] for row in self.group_zone_counts])
-        # On tiny neighborhoods a long failed chain costs more than trying
-        # a different root next time. Keep all four depths available.
+        # В маленькой окрестности длинная неудачная цепочка дороже, чем попытка
+        # с другим корнем на следующей итерации. Сохраняем все четыре глубины.
         plan, budget = {}, [10 if self.S <= 12 else 20]
         for m in targets:
             if self._repair_chain(plan, state, s, m, 4, budget, deadline,
@@ -1359,7 +1295,7 @@ class CloudSolver:
         return None
 
     def _select_block(self):
-        """[SEARCH] Grow a small flow/node/replica neighborhood incrementally."""
+        """[SEARCH] Постепенно расширяем малую окрестность потоков, нод и реплик."""
         if self._nm < 4:
             return []
         size = min(self._nm, self.rnd.randrange(4, 7))
@@ -1390,9 +1326,9 @@ class CloudSolver:
         return block
 
     def _search_block(self, block, deadline, max_states=112):
-        """[SEARCH] Incremental objective in bounded DFS; exact plan validation ONCE.
-        External flow costs cached per service/destination; internal pairs,
-        activation and replica feasibility incorporated as assignments are made.
+        """[SEARCH] Инкрементальная стоимость в ограниченном DFS; точная проверка плана ОДИН раз.
+        Внешние потоки кэшируются по сервису и назначению; внутренние пары, активация
+        и допустимость реплик учитываются при построении назначений.
         """
         if not block or self.n_over:
             return None
@@ -1408,7 +1344,7 @@ class CloudSolver:
                 gz[groups[s]][zones[n]] -= 1
         if self.replica_conflict_count[0] and any(k > 1 for row in gz for k in row):
             return None
-        # Rank nodes by external flow and a fractional activation proxy.
+        # Ранжируем ноды по внешним потокам и дробной оценке активации.
         choices = {}
         external = {}
         for s in block:
@@ -1440,7 +1376,7 @@ class CloudSolver:
                     + sum(activation[m] for m in set(original) if not cnt[m])
                     + sum(v * W[original[i]][original[j]] for i, edges in enumerate(internal) for j, v in edges)
                     + self.P_replica * self.replica_conflict_count[0])
-        # Safe lower bound for nonnegative costs. Negative inputs disable it.
+        # Корректная нижняя граница при неотрицательных стоимостях. Отрицательные входы её отключают.
         prune = (self.same >= 0 and self.cross >= 0 and min(activation) >= 0
                  and all(v >= 0 for s in block for _, v in self.adjacency[s]))
         size = len(order)
@@ -1481,25 +1417,25 @@ class CloudSolver:
                 lc[m] -= c; lr[m] -= r; cnt[m] -= 1
 
         dfs(0, 0)
-        dfs = None  # do not retain the scratch buffers until cyclic GC
+        dfs = None  # не удерживаем временные буферы до циклической сборки мусора
         if best is None:
             return None
         move = self._plan_move({s: m for s, m in zip(order, best) if m != pos[s]})
         return move if move is not None and move[0] < -1e-9 else None
 
     def _propose_block(self):
-        """[SEARCH]"""
+        """[SEARCH] Выбор и локальная переоптимизация блока сервисов."""
         deadline = min(SA_END, now() + 0.001)
         return self._search_block(self._select_block(), deadline)
 
     def _close_ejection_from(self, n, deadline):
-        """[SEARCH] Evacuate n to previously active nodes, sharing the bounded repair DFS."""
+        """[SEARCH] Выселяем n на ранее активные ноды с общим ограниченным DFS восстановления."""
         if self.n_over or not self.cnt[n] or self.cnt[n] > 12:
             return None
         destinations = {m for m in range(self.N) if m != n and self.cnt[m]}
         if not destinations:
             return None
-        # Necessary aggregate capacity and allowed-node checks, before copying.
+        # Необходимые проверки суммарных ресурсов и допустимых нод до копирования.
         if (sum(self.node_cpu[m] - self.Lc[m] for m in destinations) < self.Lc[n]
                 or sum(self.node_ram[m] - self.Lr[m] for m in destinations) < self.Lr[n]):
             return None
@@ -1513,7 +1449,7 @@ class CloudSolver:
         plan, budget = {}, [60]
         for s in roots:
             if s in plan:
-                continue  # replica repair may already have evacuated this root
+                continue  # исправление репликации могло уже выселить этот корневой сервис
             if budget[0] <= 0 or now() >= deadline:
                 return None
             for m in self._chain_targets(s, state, destinations):
@@ -1523,14 +1459,14 @@ class CloudSolver:
             else:
                 return None
         if state[1][n] or len(plan) <= len(roots):
-            return None  # ordinary CLOSE already handles evacuation without ejections
+            return None  # обычный CLOSE уже обрабатывает выселение без вытеснений
         return self._plan_move(plan)
 
     def _propose_close_ejection(self):
-        """[SEARCH]"""
+        """[SEARCH] Предложение закрытия ноды с вытеснениями."""
         deadline = min(SA_END, now() + 0.0015)
-        # Choose from light active nodes; keep randomness rather than always
-        # hammering the same impossible evacuation.
+        # Выбираем среди слабо загруженных активных нод; сохраняем случайность вместо
+        # постоянных попыток одного и того же невозможного выселения.
         candidates = [n for n in range(self.N) if 0 < self.cnt[n] <= 12]
         if not candidates:
             return None
@@ -1539,7 +1475,7 @@ class CloudSolver:
         return self._close_ejection_from(n, deadline)
 
     def _compile_schedule(self):
-        """[SEARCH] Four CDFs; disabled operators are never looked up or called."""
+        """[SEARCH] Четыре CDF; отключённые операторы не ищутся и не вызываются."""
         if len(MOVE_WEIGHTS) != 4:
             raise ValueError("four phase weight rows required")
         schedules = []
@@ -1556,13 +1492,13 @@ class CloudSolver:
                 if method is None:
                     raise ValueError("unimplemented operator: " + name)
                 if name == "flow" and not (self.flow_pairs and self.total_volume > 0):
-                    continue  # transferred to RANDOM below
+                    continue  # вес переносится в RANDOM ниже
                 if name == "random":
-                    continue  # random occupies the tail, including missing FLOW
+                    continue  # RANDOM занимает хвост, включая отсутствующий FLOW
                 total += weight / 100
                 limits.append(total)
                 moves.append(method)
-            # A zero RANDOM weight must not gain a floating-point tail.
+            # Нулевой вес RANDOM не должен получать хвост из-за округления.
             if limits and weights[-1] == 0 and (self.flow_pairs and self.total_volume > 0 or weights[0] == 0):
                 limits[-1] = 1.0
             schedules.append((limits, moves))
@@ -1621,8 +1557,8 @@ class CloudSolver:
 
         return it
 
-    def annealing(self):
-        """[SEARCH] Основные фазы отжига"""
+    def _annealing_base(self):
+        """[SEARCH] Исходные фазы отжига BASE; резервная ветка POP01."""
         self.load(self.initial_placement)
         self.best["E"] = self.E[0]
         self.best["pos"] = self.initial_placement[:]
@@ -1690,6 +1626,314 @@ class CloudSolver:
         if self.best["pos"] is not None and not self.best["printed"]:
             self.emit(self.best["pos"])
 
+    def _repack_pair(self, a, b, cache):
+        """[MODEL][SEARCH] Условная QUBO двух узлов, до 14 бинарных переменных.
+        Бит 0 назначает сервис на a, бит 1 — на b. Сервисы вне блока фиксированы.
+        Перебираем назначения с учётом CPU, RAM, доменов и реплик; затем
+        оцениваем точную условную энергию потоков и активации.
+        """
+        if a == b or not (self.cnt[a] or self.cnt[b]):
+            return None
+        pos = self.pos
+        zone = self.zone_of_node
+        za, zb = zone[a], zone[b]
+        if self.replica_conflict_count[0] or self.n_over:
+            return None
+        choices = [s for s in sorted(self.on[a] | self.on[b])
+                   if a in self.allowed_set[s] and b in self.allowed_set[s]]
+        if len(choices) > 14:
+            choices = self.rnd.sample(choices, 14)
+        k = len(choices)
+        if k < 2:
+            return None
+        idx = {s: i for i, s in enumerate(choices)}
+        if k not in cache:
+            masks = np.arange(1 << k, dtype=np.uint32)
+            bits = ((masks[:, None] >> np.arange(k, dtype=np.uint32)) & 1).astype(float)
+            cache[k] = (masks, bits)
+        masks, bits = cache[k]
+        cpu = np.array([self.service_cpu[s] for s in choices], dtype=float)
+        ram = np.array([self.service_ram[s] for s in choices], dtype=float)
+        old = np.array([pos[s] == b for s in choices], dtype=bool)
+        fc_b = self.Lc[b] - cpu[old].sum()
+        fr_b = self.Lr[b] - ram[old].sum()
+        fc_a = self.Lc[a] - cpu[~old].sum()
+        fr_a = self.Lr[a] - ram[~old].sum()
+        cb, rb = bits @ cpu, bits @ ram
+        valid = ((cb + fc_b <= self.node_cpu[b]) & (cpu.sum() - cb + fc_a <= self.node_cpu[a])
+                 & (rb + fr_b <= self.node_ram[b]) & (ram.sum() - rb + fr_a <= self.node_ram[a]))
+        # Разделение реплик: фиксированные соседи исключают одну из зон,
+        # две свободные реплики одной группы должны получить разные биты.
+        linear = np.zeros(k)
+        internal = []
+        W = self.W
+        for i, s in enumerate(choices):
+            for t in self.replica_neighbors[s]:
+                j = idx.get(t)
+                if j is not None:
+                    if j > i:
+                        if za == zb:
+                            return None
+                        valid &= bits[:, i] != bits[:, j]
+                else:
+                    zz = zone[pos[t]]
+                    if zz == za:
+                        valid &= bits[:, i] == 1
+                    if zz == zb:
+                        valid &= bits[:, i] == 0
+            for t, v in self.adjacency[s]:
+                j = idx.get(t)
+                if j is None:
+                    linear[i] += v * (W[b][pos[t]] - W[a][pos[t]])
+                elif j > i:
+                    internal.append((i, j, v * W[a][b]))
+        ids = np.flatnonzero(valid)
+        if len(ids) <= 1:
+            return None
+        X = bits[ids]
+        val = X @ linear
+        for i, j, weight in internal:
+            val += weight * (X[:, i] != X[:, j])
+        # y аналитически определяется числом сервисов на узле.
+        if self.cnt[a] == int((~old).sum()):
+            val += self.activation_cost[a] * (masks[ids] != (1 << k) - 1)
+        if self.cnt[b] == int(old.sum()):
+            val += self.activation_cost[b] * (masks[ids] != 0)
+        best_bits = X[int(val.argmin())]
+        plan = {s: b if bit else a for s, bit in zip(choices, best_bits)
+                if pos[s] != (b if bit else a)}
+        move = self._plan_move(plan)
+        return move if move is not None and move[0] < -1e-9 else None
 
-if __name__ == "__main__":
-    CloudSolver(json.load(sys.stdin))
+    def _repack_descent(self, deadline):
+        """[COLD] Точные блочные улучшения: связанные и случайные пары узлов."""
+        if self.N < 2 or now() >= deadline:
+            return
+        self.load(self.best['pos'])
+        cache = {}
+        missed = 0
+        while now() < deadline:
+            if self.total_volume > 0 and self.rnd.random() < .65:
+                i = min(len(self.flow_pairs)-1, bisect_right(self.cum_volume, self.rnd.random()*self.total_volume))
+                s, t, _ = self.flow_pairs[i]
+                a, b = self.pos[s], self.pos[t]
+                if a == b:
+                    b = self.rnd.randrange(self.N)
+            else:
+                a, b = self.rnd.sample(range(self.N), 2)
+            move = self._repack_pair(a, b, cache)
+            if move is not None:
+                self._commit(move)
+                missed = 0
+            else:
+                missed += 1
+            if missed >= max(24, self.N * 3):
+                break
+
+    def annealing(self):
+        """[POPULATION] Блочный heat-bath поиск POP01 с сохранённым ранним SA и резервными ветками."""
+        if self.S < 12 or self.S > 400 or self.N > 70 or (not self.movable):
+            return self._annealing_base()
+
+        # Ранний сегмент исходного SA.
+        self.move_schedule = self._compile_schedule()
+        self._anneal_segment(self.movable, min(0.78, SA_END - 0.2), max(5.0, self.Mscale * 0.035), 0.1, phase=0)
+
+        # Исходные настройки переменных окружения для потоков NumPy.
+        os.environ['OPENBLAS_NUM_THREADS'] = '1'
+        os.environ['OMP_NUM_THREADS'] = '1'
+        os.environ['MKL_NUM_THREADS'] = '1'
+
+        # Матрицы модели и размер популяции.
+        rng = np.random.default_rng(SEED)
+        S, N, Z = (self.S, self.N, self.Z)
+        B = 128
+        ii = np.arange(B)
+        V = np.zeros((S, S))
+        W = np.array(self.W, dtype=float)
+        z = np.array(self.zone_of_node)
+        C = np.array(self.service_cpu, dtype=float)
+        R = np.array(self.service_ram, dtype=float)
+        NC = np.array(self.node_cpu, dtype=float)
+        NR = np.array(self.node_ram, dtype=float)
+        A = np.array(self.activation_cost, dtype=float)
+        for s, t, v in self.flow_pairs:
+            V[s, t] = V[t, s] = v
+        ns = [np.flatnonzero(V[:, s]) for s in range(S)]
+        allowed = np.zeros((S, N), bool)
+        for s, a in enumerate(self._idom):
+            allowed[s, list(a)] = True
+
+        # Блоки отдельных сервисов и групп реплик.
+        groups = [[] for _ in range(self.G)]
+        singles = []
+        for s, g in enumerate(self.group_of_service):
+            if g >= 0:
+                groups[g].append(s)
+            else:
+                singles.append(s)
+        blocks = []
+        zmask = z[None, :] == np.arange(Z)[:, None]
+        for ss in groups + [[s] for s in singles]:
+            if not ss:
+                continue
+            zd = [np.flatnonzero([np.any(allowed[s] & m) for m in zmask]) for s in ss]
+            if math.prod(map(len, zd)) > 20000:
+                return self._annealing_base()
+            opts = np.array([p for p in itertools.product(*zd) if len(set(p)) == len(p)], dtype=int)
+            if not len(opts):
+                return self._annealing_base()
+            blocks.append((np.array(ss), opts))
+
+        # Популяция из лидера и уникальных жадных стартов.
+        P = np.tile(self.best['pos'], (B, 1))
+        starts = []
+        seen = set()
+        for v, p in sorted(self.greedy_pool, key=lambda x: x[0]):
+            key = tuple(p)
+            if key not in seen:
+                seen.add(key)
+                starts.append(p)
+        for k in range(1, B):
+            if k % 3 and starts:
+                P[k] = starts[k // 3 % len(starts)]
+
+        # Восстановление загрузок, счётчиков и условных потоковых энергий.
+        def state():
+            """[POPULATION] Пересчёт загрузок, счётчиков и потоковой энергии."""
+            lc = np.zeros((B, N))
+            lr = lc.copy()
+            cnt = lc.copy()
+            np.add.at(lc, (ii[:, None], P), C)
+            np.add.at(lr, (ii[:, None], P), R)
+            np.add.at(cnt, (ii[:, None], P), 1)
+            F = np.einsum('st,btn->bsn', V, W[P], optimize=True)
+            return (lc, lr, cnt, F)
+        lc, lr, cnt, F = state()
+
+        # Исходная стоимость, масштаб и ресурсные штрафы.
+        eidx = np.array([(s, t) for s, t, v in self.flow_pairs], dtype=int).reshape(-1, 2)
+        ev = np.array([v for s, t, v in self.flow_pairs])
+        raw = lambda: (cnt > 0) @ A + (W[P[:, eidx[:, 0]], P[:, eidx[:, 1]]] * ev).sum(axis=1)
+        unit = max(1.0, self.total_volume * 2 / max(1, S) * max(abs(self.same), abs(self.cross)) * 0.3)
+        pc = unit / max(1.0, float(C.mean()) ** 2)
+        pr = unit / max(1.0, float(R.mean()) ** 2)
+
+        # Регистрация допустимого лидера.
+        def record():
+            """[POPULATION] Проверка и регистрация допустимого лидера."""
+            valid = (lc <= NC + 1e-08).all(axis=1) & (lr <= NR + 1e-08).all(axis=1)
+            vi = ii[valid]
+            if not len(vi):
+                return valid
+            pp = P[vi]
+            v = (cnt[vi] > 0) @ A + (W[pp[:, eidx[:, 0]], pp[:, eidx[:, 1]]] * ev).sum(axis=1)
+            j = int(v.argmin())
+            k = vi[j]
+            if v[j] < self.best['E'] - 1e-08:
+                p = P[k].tolist()
+                if self._initial_valid(p):
+                    self.best['E'] = self.placement_cost(p)
+                    self.best['pos'] = p
+                    if self.output_state['count'] < 240:
+                        self.emit(p)
+            return valid
+
+        # Температуры и адаптивные множители.
+        pen = lambda x: np.maximum(x, 0.0) ** 2
+        baseT = unit * 0.24
+        factors = np.geomspace(0.12, 2.5, B)
+        mul = np.geomspace(0.6, 2.0, B)
+        sweep = 0
+        last_reset = now()
+        order = list(range(len(blocks)))
+        record()
+
+        # Основной цикл популяционного поиска.
+        while now() < SA_END - 1.15:
+            sweep += 1
+            rng.shuffle(order)
+            cyc = (now() - last_reset) / 2.1
+            T = baseT * factors * max(0.12, 1 - min(1.0, cyc) * 0.88)
+            PC = pc * mul[:, None]
+            PR = pr * mul[:, None]
+            for step, k in enumerate(order):
+                ss, opts = blocks[k]
+                old = P[:, ss].copy()
+                m = len(ss)
+                for j, s in enumerate(ss):
+                    a = old[:, j]
+                    lc[ii, a] -= C[s]
+                    lr[ii, a] -= R[s]
+                    cnt[ii, a] -= 1
+                xc = lc - NC
+                xr = lr - NR
+                ec = pen(xc)
+                er = pen(xr)
+                vals = []
+                nodes = []
+                for j, s in enumerate(ss):
+                    f = F[:, s, :].copy()
+                    for h, t in enumerate(ss):
+                        if j != h and V[s, t]:
+                            f -= V[s, t] * W[old[:, h]]
+                    d = f + (cnt == 0) * A + PC * (pen(xc + C[s]) - ec) + PR * (pen(xr + R[s]) - er)
+                    d[:, ~allowed[s]] = np.inf
+                    d -= T[:, None] * rng.gumbel(size=(B, N))
+                    if m == 1:
+                        nodes.append(d.argmin(axis=1)[:, None])
+                        break
+                    dz = np.where(zmask[None, :, :], d[:, None, :], np.inf)
+                    a = dz.argmin(axis=2)
+                    nodes.append(a)
+                    vals.append(np.take_along_axis(dz, a[:, :, None], axis=2)[:, :, 0])
+                if m == 1:
+                    new = nodes[0]
+                else:
+                    scores = sum((v[:, opts[:, j]] for j, v in enumerate(vals)))
+                    choice = opts[scores.argmin(axis=1)]
+                    new = np.stack([a[ii, choice[:, j]] for j, a in enumerate(nodes)], axis=1)
+                for j, s in enumerate(ss):
+                    a = new[:, j]
+                    b = old[:, j]
+                    lc[ii, a] += C[s]
+                    lr[ii, a] += R[s]
+                    cnt[ii, a] += 1
+                    changed = ii[a != b]
+                    if len(changed):
+                        ix = ns[s]
+                        if len(changed) > B * .65:
+                            F[:, ix, :] += V[ix, s][None, :, None] * (W[a] - W[b])[:, None, :]
+                        else:
+                            F[changed[:, None], ix[None, :], :] += V[ix, s][None, :, None] * (W[a[changed]] - W[b[changed]])[:, None, :]
+                    P[:, s] = a
+                if step % 12 == 11:
+                    record()
+                if now() >= SA_END - 1.15:
+                    break
+            feasible = record()
+            if sweep % 3 == 0:
+                mul = np.clip(mul * np.where(feasible, 0.91, 1.12), 0.4, 12.0)
+            if now() - last_reset >= 2.1:
+                rank = raw() + pc * pen(lc - NC).sum(axis=1) * mul + pr * pen(lr - NR).sum(axis=1) * mul
+                # [SEARCH] Доводим лидера перед очередным заселением популяции.
+                if now() < SA_END - 1.55:
+                    self._repack_descent(min(now()+.22, SA_END-1.45))
+                    self._anneal_segment(self.movable, min(now()+.12, SA_END-1.2),
+                                         max(1., self.Mscale*.012), .04, phase=3)
+                inds = np.argsort(rank)[B // 2:]
+                P[inds] = self.best['pos']
+                lc, lr, cnt, F = state()
+                mul = np.clip(mul, 0.65, 2.5)
+                last_reset = now()
+        self.load(self.best['pos'])
+        if now() < SA_END - .55:
+            self._repack_descent(SA_END - .50)
+        if now() < SA_END - .05:
+            self._anneal_segment(self.movable, SA_END - .03, max(.5, self.Mscale*.012), .04, phase=3)
+        if not self.best['printed'] and self.output_state['count'] < 240:
+            self.emit(self.best['pos'])
+
+
+if __name__ == '__main__':
+    PopulationCloudSolver(json.load(sys.stdin))
