@@ -547,7 +547,3 @@ flowchart TD
 
     style MOVES fill:#161b22,stroke:#58a6ff,stroke-width:1px
 ```
-
-### Отжиг `POP` (популяции)
-
-> Тут будет описание отжига популяциями
